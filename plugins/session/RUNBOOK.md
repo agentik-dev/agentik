@@ -42,7 +42,11 @@ resolves to deny, even though Claude Code still reports success. Read section
    `lines.wake` is `on` or `off`, kept by hand: under `session` in a repo's
    `.claude/agentik/config.yaml`, and in the user's file under `profiles.<name>`, or under
    `defaults` for every profile. The repo's word is over the user's, and a profile's over
-   `defaults`. Nothing is merged into `~/.claude/settings.json`. To upgrade, the plugin
+   `defaults`. An Auggie session has no such hook: its supervisor runs `line wake take`, which
+   judges by the same rules, records the wake under the checkout's lock and prints one JSON
+   object with the lines' IDs and the prompt, and `line wake return`, which gives a wake back
+   by its ID. It wakes only where `lines.wake` and `wake.auggie`, beside `wake.codex` and
+   shipped `off`, are both `on`, by the same layers. Nothing is merged into `~/.claude/settings.json`. To upgrade, the plugin
    first: `claude plugin update session@agentik`, which new sessions pick up and
    live ones when they respawn or run `/reload-plugins`; a new session moves the launcher. With
    the switch on, or under an older shim, hooks run that CLI. A CLI older than its
