@@ -538,6 +538,7 @@ class Offers:
             except (OSError, ValueError, RecursionError):
                 return self._none(record, "it cannot be recorded")
             if not waiter.record(chain.state, checkout, thread, now, ids, here):
+                codex_work.unstamp(chain.home, now)
                 return self._none(record, "it cannot be recorded")
             try:
                 # A late copy may be accepted just now: its record is this offer's too. The last
@@ -547,7 +548,8 @@ class Offers:
                 self.before = self._found(chain.home, REFUSED)
                 store.write_private(chain.home / OFFER, json.dumps(sent))
             except OSError:
-                self._give_back(chain, sent)
+                self._give_back(chain, sent, sent_out=False)
+                codex_work.unstamp(chain.home, now)
                 return self._none(record, "it cannot be recorded")
         finally:
             os.close(held)
@@ -698,13 +700,15 @@ class Offers:
         done = self._found(home, ACCEPTED)
         return bool(done) and (done.get("thread"), done.get("turn")) == (sent["thread"], sent["turn"])
 
-    def _give_back(self, chain, sent):
-        """Its line is eligible again; the wake itself still counts toward the hour's four."""
+    def _give_back(self, chain, sent, sent_out=True):
+        """Its line is eligible again; the wake itself still counts toward the hour's four, where
+        it was sent."""
         from . import waiter
         had = waiter._wakes(chain.state, sent["checkout"], sent["thread"])
+        at = had["at"] if sent_out else [v for v in had["at"] if v != sent["at"]]
         with suppress(OSError):
             store.write_private(waiter._wakes_file(chain.state, sent["checkout"], sent["thread"]),
-                                json.dumps({"session": sent["thread"], "at": sorted(had["at"]),
+                                json.dumps({"session": sent["thread"], "at": sorted(at),
                                             "ids": sorted(had["ids"] - set(sent["ids"]))}))
 
     def _woken(self, chain, record, now):

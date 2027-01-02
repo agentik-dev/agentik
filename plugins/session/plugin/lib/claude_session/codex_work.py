@@ -450,6 +450,19 @@ def aside(home) -> bool:
     return True
 
 
+def unstamp(home, now):
+    """The wake kept at `now` by `spend` or `stamp` was not recorded in full and not sent: it
+    costs nothing in the hour, nor of stage 3's eight (review 12, F3)."""
+    with suppress(OSError, ValueError, RecursionError):
+        d = _read(home)
+        gone = [s for at, s in (d or {}).get("at", []) if at == now]
+        if gone:
+            d["at"] = [[at, s] for at, s in d["at"] if at != now]
+            if 3 in gone and d["out"] is not None:
+                d.update(out=None, wakes=max(0, d["wakes"] - 1))
+            store.write_private(home / COUNT, json.dumps(d))
+
+
 def _digest(act):
     return act and hashlib.sha256(act.encode("utf-8", "surrogatepass")).hexdigest()
 

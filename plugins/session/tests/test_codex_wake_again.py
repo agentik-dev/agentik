@@ -169,3 +169,40 @@ def test_a_torn_count_with_wake_work_stays_closed_and_is_named(sup, two):
     assert sup.poll() is None and not sup.fx.queued
     assert any(codex_work.COUNT in w for w in sup.whys)
     assert not (sup.home / codex_work.UNREAD).exists()
+
+
+# ---- item 4: a wake not recorded in full and not sent costs nothing -------------------------
+
+def failing(monkeypatch, where):
+    if where == "record":
+        monkeypatch.setattr(waiter, "record", lambda *a, **k: False)
+        return
+    real = codex_wake.store.write_private
+
+    def offer(p, *a):
+        if p.name == codex_wake.OFFER:
+            raise OSError("no space")
+        return real(p, *a)
+
+    monkeypatch.setattr(codex_wake.store, "write_private", offer)
+
+
+@pytest.mark.parametrize("where", ["record", "offer"])
+def test_a_line_wake_not_recorded_costs_nothing(two, plain, monkeypatch, where):
+    a, b = two
+    s = Sup(a, "alpha-codex", T1)
+    send(b, a)
+    failing(monkeypatch, where)
+    assert s.poll() is None and s.whys == ["it cannot be recorded"] and not s.fx.queued
+    count = json.loads((s.home / codex_work.COUNT).read_text())
+    assert count["at"] == [] and waiter._wakes(state(), s.cwd, T1)["at"] == []
+
+
+@pytest.mark.parametrize("where", ["record", "offer"])
+def test_a_ready_wake_not_recorded_costs_nothing_of_the_eight(two, plain, monkeypatch, where):
+    s = Ready(two[0])
+    failing(monkeypatch, where)
+    for n in range(3):
+        assert s.poll(at=s.t0 + 30 * MIN + 2 * n) is None
+    count = json.loads((s.home / codex_work.COUNT).read_text())
+    assert count["at"] == [] and count["wakes"] == 0 and count["out"] is None
