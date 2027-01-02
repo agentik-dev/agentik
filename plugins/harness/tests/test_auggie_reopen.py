@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import shutil
 import signal
 import subprocess
 import sys
@@ -704,6 +705,7 @@ def ended(*_):
 signal.signal(signal.SIGTERM, ended)
 time.sleep(plan.get("waits", 0))
 say("SessionStart")
+time.sleep(plan.get("waits_before_prompt", 0))
 if plan.get("prompt", True):
     last = [arg for arg in sys.argv[1:] if arg != "--"][-1:] or ["the owner's first"]
     say("PromptSubmit", user_prompt=last[0] + plan.get("added", ""))
@@ -757,9 +759,12 @@ class ReopenTest(HarnessBase):
             self.addCleanup(patched.stop)
 
     def run_host(self, *plan, flags=(), **kwargs):
-        """One supervisor over clients that do as `plan` says. Returns its exit and its two outputs."""
+        """One supervisor over clients that do as `plan` says. Returns its exit and its two outputs.
+        No session log of an earlier run is left: beside a full one, and with no wait, a client is
+        rightly reopened between its start and its first prompt."""
         if self.calls.exists():
             self.calls.unlink()
+        shutil.rmtree(Path(self.home) / ".augment" / "sessions-v2", ignore_errors=True)
         os.environ["TEST_PLAN"] = json.dumps(plan)
         out, err = io.StringIO(), kwargs.pop("err", None) or io.StringIO()
         self.adapter = kwargs.pop("adapter", None) or AuggieAdapter(list(flags))
@@ -818,7 +823,7 @@ class ReopenTest(HarnessBase):
 
     def test_only_at_respawn_and_with_the_setting_on(self):
         for name, plan, setting in (("below", {"total": 161999}, "on"), ("off", {}, "off"),
-                                    ("a turn is open", {"stop": False}, "on")):
+                                    ("a turn is open", {"stop": False, "waits_before_prompt": 0.5}, "on")):
             with self.subTest(name=name):
                 self.write(os.path.join(self.repo, ".agentik", "config.yaml"),
                            "context:\n  auto_handover_interactive: %s\n" % setting)
@@ -977,8 +982,6 @@ class ReopenTest(HarnessBase):
                 self.assertEqual((code, len(self.starts())), (0, 1))
                 self.assertEqual(err.count(words), 1)
                 self.assertEqual(len(err.splitlines()), 1)
-                for folder in logs:
-                    (_auggie_host.folder(self.home, folder) / (SID + ".jsonl")).unlink()
 
     def line_to_type(self, err):
         self.assertEqual(err.splitlines()[-1], "agentik harness session --host auggie --reopen " + SID)
