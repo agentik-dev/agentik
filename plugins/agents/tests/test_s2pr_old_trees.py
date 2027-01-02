@@ -348,6 +348,41 @@ class DiffTest(Planted, al25.Resume):
         self.refused(self.trees[2], W.NO_RECORD)
 
 
+# -- the fix of review 7, 4: the repository's own git folder replaced --------------------------------
+
+class OtherGitTest(Planted, al25.Resume):
+    lost_run, left, status = LeftTest.lost_run, LeftTest.left, LeftTest.status
+    diff = DiffTest.diff
+
+    def replaced(self):
+        git = os.path.join(self.repo, ".git")
+        os.rename(git, git + "-old")
+        shutil.copytree(git + "-old", git, symlinks=True)
+
+    def test_left_and_status_put_no_removal_line_under_it(self):
+        tree = self.lost_run()
+        put(tree, "half.txt")
+        self.replaced()
+        (found,) = self.left()
+        self.assertEqual((found["paths"], found["refused"], found["lines"]), ([], True, []))
+        self.assertIn("Run no git in that folder, nor in the repository before you have read its "
+                      "git folder", found["unread"])
+        text = self.status()
+        self.assertIn("worktree left: %s; not read: " % tree, text)
+        self.assertNotIn("\n  git -C", text)
+        self.assertNotIn("\n  git -C", "\n".join(CLI.write_check(self.roots, self.lane())))
+        rc, out, _err = self.diff()
+        self.assertEqual(rc, 1)
+        self.assertIn("nor in the repository before you have read its git folder", out)
+
+    def test_the_lanes_own_git_folder_keeps_its_removal_line(self):
+        tree = self.lost_run()
+        self.swap(tree)
+        (found,) = self.left()
+        self.assertEqual(len(found["lines"]), 1)
+        self.assertIn("worktree remove --force", found["lines"][0])
+
+
 # -- item 5: the trial --------------------------------------------------------------------------------
 
 class TrialTest(Planted, al23.Several):

@@ -1647,7 +1647,8 @@ def lost(rec, home=None, key=None):
     refuses it: nested, gated, a control character, anything but a regular file, or a file
     holding a key. `rec` holds the identity `make` recorded (an old run's by `runs.known`): where
     the worktree is another one now, or nothing was recorded, no git starts in it, and it is named
-    with `unread`, why it was not read, no paths and the removal alone. The leak scan looks for the key's value where the caller holds one, and for
+    with `unread`, why it was not read, no paths and the removal alone, or no line at all where
+    the repository's own git folder is not the recorded one. The leak scan looks for the key's value where the caller holds one, and for
     an age key's prefix always; the doctor and `fanout status` hold no key, so there the prefix
     scan alone runs. A record `settle` refused as a leak stays refused."""
     tree, repo = rec.get("worktree"), rec.get("repo")
@@ -1657,8 +1658,10 @@ def lost(rec, home=None, key=None):
     why = same(rec)
     if why:         # brief 6: a worker's code may have run there, so it is compared first
         ours = rec.get(IDENT) is None or _ours(rec[IDENT])
-        return {"worktree": tree, "repo": repo, "paths": [], "lines": [remove], "refused": True,
-                "unread": "%s. %s" % (why, hands_off(rec, ours))}
+        # review 7: where the repository's own git folder is not the recorded one either, no
+        # line that starts git there stands under the words that say to read it first
+        return {"worktree": tree, "repo": repo, "paths": [], "lines": [remove] if ours else [],
+                "refused": True, "unread": "%s. %s" % (why, hands_off(rec, ours))}
     blind = False   # n306: no base read and a filter configured, so no plain status runs
     src = rec.get("head") or rec.get("from_sha") or "HEAD"
     if src == "HEAD" and git(tree, "rev-parse", "-q", "--verify", "HEAD")[0] != 0:
