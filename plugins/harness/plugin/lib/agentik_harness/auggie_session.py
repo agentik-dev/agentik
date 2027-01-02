@@ -24,6 +24,16 @@ from .yaml_lite import find_git_top, preferences_or_defaults
 
 LAUNCH = "AGENTIK_AUGGIE_LAUNCH"
 START_TIMEOUT = 30
+# A client that ends this soon after the signal is reopened, whatever event came between; after this
+# time the signal counts as outlived (design/73, section 6 step 1).
+OUTLIVED_SECONDS = 30
+# A waiting message (design/73, section 4): Session's `line wake` is asked at most once in
+# WAKE_EVERY seconds, its answer is waited for WAKE_LIMIT seconds, and after an answer that the switch
+# is off or the verb unknown the next look is WAKE_QUIET seconds later.
+WAKE_EVERY = 30
+WAKE_LIMIT = 5
+WAKE_QUIET = 600
+WAKE_FORM = "agentik.line-wake/1"
 IDLE_SECONDS = 300
 # The host ends a hook after 8 seconds, so two runs of one event land within that time.
 REPEAT_SECONDS = 8
@@ -308,8 +318,10 @@ def observe(event, payload, sid, mark, env, workspace, denied=False):
             if doc.get("expected") and prompt is not None:
                 same = _digest(prompt) == doc["expected"]
                 if same and doc.get("reopened"):
-                    # Nothing but this text confirms a reopening, however late it comes.
+                    # Nothing but this text confirms a reopening, however late it comes. A message that
+                    # it showed is no longer to be given back.
                     doc["submitted"] = True
+                    doc.pop("wake", None)
                 doc.setdefault("submitted", same)
             elif event == "PreToolUse" and doc.get("expected"):
                 doc["tool_observed"] = True
@@ -447,6 +459,65 @@ def record(args, env, out, err):
         return 2
 
 
+def _respawn_reached(doc, log, env):
+    """Whether this conversation stands at RESPAWN, by its log or the last event that read it, whatever
+    part A's settings say. Settings that cannot be read say yes, so that no message wakes it."""
+    try:
+        context = preferences_or_defaults(cwd=doc.get("workspace"), env=env)[0].get("context") or {}
+        if log.tokens is None:
+            return doc.get("mark") == "RESPAWN"
+        ceiling = auggie_meter.ceiling_for(doc.get("model_id"), context, log.window)
+        return log.tokens / ceiling >= float(context.get("respawn_pct", 0.90))
+    except (ValueError, TypeError, AttributeError):
+        return True
+
+
+def ask_wake(session_bin, words, env):
+    """One act of Session's `line wake`: ("yes" or "no", its answer), ("verb", None) for an exit 2,
+    or ("late", None) and ("torn", None) where no whole answer was read in WAKE_LIMIT seconds."""
+    try:
+        done = subprocess.run([session_bin, "line", "wake"] + words, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=WAKE_LIMIT)
+    except subprocess.TimeoutExpired:
+        return "late", None
+    except (OSError, subprocess.SubprocessError):
+        return "torn", None
+    if done.returncode == 2:
+        return "verb", None
+    try:
+        answer = json.loads(done.stdout.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        answer = None
+    if done.returncode or not isinstance(answer, dict) or answer.get("form") != WAKE_FORM:
+        return "torn", None
+    if words[0] == "return":
+        return ("yes", answer) if isinstance(answer.get("returned"), list) else ("torn", None)
+    ids, text = answer.get("ids"), answer.get("text")
+    if answer.get("due") is True and isinstance(text, str) and text and isinstance(ids, list) and ids \
+            and all(isinstance(one, str) for one in ids):
+        return "yes", answer
+    if answer.get("due") is False and isinstance(answer.get("why"), str):
+        return "no", answer
+    return "torn", None
+
+
+def give_back_named(session_bin, keys, env):
+    """Give back the wake that each record names, and take the name away once it is done. A record
+    whose `return` fails keeps it, so that the next try finds it. Returns whether all were done."""
+    done = True
+    for key in keys:
+        wake = (read_meter(key, env) or {}).get("wake")
+        if not isinstance(wake, dict) or not isinstance(wake.get("id"), str):
+            continue
+        kind = ask_wake(session_bin, ["return", "--dir", str(wake.get("dir") or "."), "--wake",
+                                      wake["id"]], env)[0] if session_bin else "torn"
+        if kind == "yes":
+            patch_meter(key, {"wake": None}, env=env, create=False)
+        else:
+            done = False
+    return done
+
+
 def reopens_idle(context):
     """True only when `context.auggie_reopen_idle` is true, yes, on or 1, in any case."""
     return str((context or {}).get("auggie_reopen_idle")).strip().lower() in _TRUE_WORDS
@@ -530,9 +601,33 @@ def _held_words(held):
     return ("its client in %s is still ending" if held[1] else "another session of it lives in %s") % held[0]
 
 
-def interrupted(cwd, env, term, chosen=None):
+def _last_purpose(conversation, env):
+    """What the newest record of this conversation was reopened for, or None."""
+    root, newest = os.path.join(state_dir(env), "sessions"), (0, None)
+    try:
+        names = [name for name in os.listdir(root) if name.startswith("auggie-")]
+    except OSError:
+        return None
+    for name in names:
+        path = os.path.join(root, name, "meter.json")
+        doc = auggie_meter.read_snapshot(path)
+        if doc.get("session_id") != conversation:
+            continue
+        try:
+            at = os.stat(path).st_mtime
+        except OSError:
+            continue
+        mark = doc.get("reopening") if isinstance(doc.get("reopening"), dict) else {}
+        if at >= newest[0]:
+            newest = at, mark.get("purpose") or doc.get("purpose")
+    return newest[1]
+
+
+def interrupted(cwd, env, term, chosen=None, session_bin=None):
     """Name once each conversation of this checkout whose supervisor ended between its signal and the
-    next start. Returns the records of `chosen`, which this launch takes up and so does not name."""
+    next start. Returns the records of `chosen`, which this launch takes up and so does not name.
+    A wake that a record of this checkout, or of `chosen`, names and whose supervisor has ended is
+    given back (design/73, section 7)."""
     here, root, mine = os.path.realpath(cwd), os.path.join(state_dir(env), "sessions"), []
     here = find_git_top(here) or here
     try:
@@ -543,6 +638,12 @@ def interrupted(cwd, env, term, chosen=None):
         path = os.path.join(root, key, "meter.json")
         doc = auggie_meter.read_snapshot(path)
         mark, folder, sid = doc.get("reopening"), doc.get("workspace"), doc.get("session_id")
+        place = folder if isinstance(folder, str) else doc.get("folder")
+        if (isinstance(doc.get("wake"), dict) and (
+                sid == chosen and chosen is not None
+                or isinstance(place, str) and (find_git_top(place) or place) == here)
+                and not _lives(doc, "supervisor", path)):
+            give_back_named(session_bin, [key], env)
         if (not isinstance(mark, dict) or not mark.get("signalled_at") or not isinstance(folder, str)
                 or not valid_conversation_id(sid) or (find_git_top(folder) or folder) != here
                 or _lives(doc, "supervisor", path)):
@@ -576,7 +677,19 @@ class AuggieAdapter:
         self.before = []
         self.log = None
         self.signalled = False
+        self.signalled_at = None
         self.told = set()
+        # What a reopening is for, `handover` or `message`, and the text that it sends (design/73,
+        # section 6 step 3). Only a reopening for the handover marks the two requests as made.
+        self.purpose = None
+        self.text = None
+        # Of a waiting message: Session's command and the launch's profile, the wake in flight, when
+        # the next look may be, and the reasons said once in this launch.
+        self.session_bin = None
+        self.profile = None
+        self.wake = None
+        self.next_look = 0
+        self.said = set()
 
     def seed(self, path, digest=None):
         got, act = _read(path, supervised=True)
@@ -596,22 +709,29 @@ class AuggieAdapter:
         self.carried = {}
         return self.flags + [prompt]
 
-    def reopen(self, conversation, log, doc=()):
-        """The next client's arguments: the same conversation, with the request as its first prompt."""
+    def reopen(self, conversation, log, doc=(), purpose="handover", text=HANDOVER_REQUEST):
+        """The next client's arguments: the same conversation, with `text` as its first prompt, or
+        none where `text` is None. `purpose` says what the reopening is for."""
         self.reopened = self.conversation = conversation
-        self.expected = _digest(HANDOVER_REQUEST)
+        self.purpose, self.text = purpose, text
+        self.expected = None if text is None else _digest(text)
         self.before = [self.key] if self.key else []
         kept = dict(doc)
         self.carried = {name: kept[name] for name in (
-            "workspace", "model_id", "mark", "owner_turn_ids", "user_turns", "wakes")
+            "workspace", "model_id", "mark", "owner_turn_ids", "user_turns", "wakes",
+            "handover_requested", "handover_reopened")
             if name in kept}
-        # Both requests of this conversation are made, so neither comes again.
-        self.carried.update(session_id=conversation, reopened=True, handover_requested=1,
-                            handover_reopened=True)
+        self.carried.update(session_id=conversation, reopened=True, purpose=purpose)
+        if purpose == "message" and self.wake:
+            # Until its text is confirmed, the next record names the wake too.
+            self.carried["wake"] = dict(self.wake)
+        if purpose == "handover":
+            # Both requests of this conversation are made, so neither comes again.
+            self.carried.update(handover_requested=1, handover_reopened=True)
         flags, end = self.flags, []
         if flags[-1:] == ["--"]:
             flags, end = flags[:-1], ["--"]
-        return flags + ["--session", log, HANDOVER_REQUEST] + end
+        return flags + ["--session", log] + ([] if text is None else [text]) + end
 
     def take_up(self, conversation, cwd, env, before=()):
         """`reopen` for the first client of a supervisor that the owner started on a conversation."""
@@ -624,7 +744,11 @@ class AuggieAdapter:
         if held:
             raise ValueError(_held_words(held) + (
                 ". The same line may be typed again later" if held[1] else ""))
-        args = self.reopen(conversation, log.path)
+        if _last_purpose(conversation, env) == "message":
+            # Its last reopening showed a message: the conversation goes on with no text of ours.
+            args = self.reopen(conversation, log.path, purpose="message", text=None)
+        else:
+            args = self.reopen(conversation, log.path)
         # Until its first event binds the workspace, this names the folder of the record.
         self.carried["folder"] = os.path.realpath(cwd)
         self.before = list(before)
@@ -636,7 +760,8 @@ class AuggieAdapter:
         patch_meter(self.key, {"client_pid": pid, "client_began": _began(pid)}, env=supervisor.env,
                     create=False)
         while self.before:
-            patch_meter(self.before.pop(), {"reopening": None}, env=supervisor.env, create=False)
+            patch_meter(self.before.pop(), {"reopening": None, "wake": None}, env=supervisor.env,
+                        create=False)
 
     def _look(self, supervisor, mark, child=None):
         """One look under the record's lock. `mark` changes the record where all holds. Returns the
@@ -669,12 +794,123 @@ class AuggieAdapter:
         return False if found[0] is None and not saved else found[0]
 
     def signal(self, supervisor):
-        """Ask an idle session for its handover by ending its client. True once the signal is out."""
+        """Reopen an idle session by ending its client, to ask for its handover or else to show it a
+        waiting message. True once the signal is out."""
+        if self.signalled:
+            if (self.purpose == "message" and self.lives_on(supervisor.env)
+                    and supervisor.clock() - self.signalled_at > OUTLIVED_SECONDS):
+                # The client outlived the signal, and its message was never shown.
+                self.signalled, self.signalled_at = False, None
+                self.give_back(supervisor)
+            return False
+        return self._ask_handover(supervisor) or self._wake(supervisor)
+
+    def _tell(self, supervisor, reason, words):
+        if reason not in self.said:
+            self.said.add(reason)
+            supervisor.say(words)
+
+    def give_back(self, supervisor):
+        """Give back the wake that this launch's records name and that no client has shown."""
+        if not give_back_named(self.session_bin, [self.key] + list(self.before), supervisor.env):
+            self._tell(supervisor, "return", "A waiting message could not be given back yet. "
+                                             "It is tried again.")
+
+    def _wake(self, supervisor):
+        """design/73, section 4: one look, `take`, the announcement, the last look, the signal."""
+        now, child, env = supervisor.clock(), supervisor.child, supervisor.env
+        if now < self.next_look or not self.session_bin:
+            return False
+        # Nothing is read before this: the whole look waits for its time.
+        self.next_look = now + WAKE_EVERY
+        self.give_back(supervisor)
+        wake, found = {"id": str(uuid.uuid4())}, {}
+
+        def look(doc):
+            sid, key_at = doc.get("session_id"), last_key(supervisor.tty_fd)
+            if (not sid or not doc.get("supervisor_began") or doc.get("wake")
+                    or reopen_refusal(doc, None, _now(), key_at, child.poll() is None)):
+                return None
+            log = auggie_meter.read_log(doc.get("workspace"), sid, env)
+            # At RESPAWN no message wakes the session, whether part A may still reopen it or not.
+            if (_respawn_reached(doc, log, env) or reopen_refusal(doc, log, _now(), key_at, True)
+                    or _held(sid, env, self.key)):
+                return None
+            wake["dir"] = doc.get("workspace") or os.getcwd()
+            found.update(sid=sid, log=log.path, began=doc["supervisor_began"])
+            doc["wake"] = dict(wake)
+            return doc
+
+        if not modify_meter(self.key, look, env, create=False) or not found:
+            return False
+        words = ["take", "--host", "auggie", "--dir", wake["dir"], "--conversation", found["sid"],
+                 "--supervisor", str(os.getpid()), "--began", str(found["began"]), "--wake", wake["id"]]
+        kind, answer = ask_wake(self.session_bin, words + (
+            ["--profile", self.profile] if self.profile else []), env)
+        if kind in ("no", "verb"):
+            patch_meter(self.key, {"wake": None}, env=env, create=False)
+            why = answer.get("why") if answer else "verb"
+            if why in ("off", "verb"):
+                self.next_look = supervisor.clock() + WAKE_QUIET
+            elif why in ("limit", "checkout"):
+                self._tell(supervisor, why, "A waiting message does not wake the idle session: %s." % (
+                    "four wakes in the last hour" if why == "limit" else "this checkout gets no wake"))
+            return False
+        if kind != "yes":
+            self._tell(supervisor, kind, "A waiting message does not wake the idle session: Session's "
+                                         "answer was late or could not be read.")
+            self.give_back(supervisor)
+            return False
+        text = answer["text"]
+
+        def announce(doc):
+            if (doc.get("wake") or {}).get("id") != wake["id"]:
+                return None
+            doc["reopening"] = {"purpose": "message", "conversation": found["sid"],
+                                "digest": _digest(text), "wake": wake["id"]}
+            return doc
+
+        refusal = [None]
+
+        def last_look(doc):
+            if (doc.get("reopening") or {}).get("wake") != wake["id"]:
+                refusal[0] = "it has changed since"
+                return None
+            log = auggie_meter.read_log(doc.get("workspace"), found["sid"], env)
+            why = reopen_refusal(doc, log, _now(), last_key(supervisor.tty_fd), None)
+            if why or _respawn_reached(doc, log, env):
+                refusal[0] = why[1] if why else "its context is full"
+                return None
+            doc["reopening"]["signalled_at"] = round(_now(), 3)
+            return doc
+
+        if not modify_meter(self.key, announce, env, create=False):
+            self.give_back(supervisor)
+            return False
+        supervisor.say("The idle session is now reopened in the same conversation, to show it a "
+                       "waiting message.")
+        if not modify_meter(self.key, last_look, env, create=False):
+            patch_meter(self.key, {"reopening": None}, env=env, create=False)
+            self._tell(supervisor, "last look", "It is not reopened: %s." % (refusal[0] or "it has changed since"))
+            self.give_back(supervisor)
+            return False
+        self.wake, self.log = wake, found["log"]
+        self.purpose, self.text, self.conversation = "message", text, found["sid"]
+        self.signalled, self.signalled_at = True, supervisor.clock()
+        try:
+            child.send_signal(signal.SIGTERM)
+        except OSError:
+            pass
+        return True
+
+    def _ask_handover(self, supervisor):
+        """Ask an idle session at RESPAWN for its handover by ending its client (part A)."""
         child, told = supervisor.child, {}
 
         def announce(doc):
             doc["reopening"] = {"purpose": "handover", "conversation": doc["session_id"],
                                 "digest": _digest(HANDOVER_REQUEST)}
+            self.purpose, self.text = "handover", HANDOVER_REQUEST
             return doc
 
         def last_look(doc):
@@ -699,13 +935,19 @@ class AuggieAdapter:
             patch_meter(self.key, {"reopening": None}, env=supervisor.env, create=False)
             supervisor.say("It is not reopened: %s." % (refusal[1] if refusal else "it has changed since"))
             return False
-        self.signalled = True
+        self.signalled, self.signalled_at = True, supervisor.clock()
         self.conversation = told["conversation"]
         try:
             child.send_signal(signal.SIGTERM)
         except OSError:
             pass
         return True
+
+    def follows(self, doc, now):
+        """Whether the client that got the signal and has ended is followed by the reopening: its mark
+        stands, or it ended within OUTLIVED_SECONDS of the signal, whatever event came between."""
+        return bool(self.signalled and (doc.get("reopening") or self.signalled_at is not None
+                                        and now - self.signalled_at <= OUTLIVED_SECONDS))
 
     def lives_on(self, env):
         """Whether an event since the signal shows that the client goes on."""
@@ -744,11 +986,19 @@ class AuggieAdapter:
 
     def unconfirmed(self, doc):
         if self.reopened:
+            if self.expected is None:
+                return False
             # The text under the same conversation, or the handover that it asked for. No tool call.
-            return doc.get("submitted") is not True and doc.get("handover_state") != "completed"
+            # A handover that nobody asked for confirms no message.
+            return doc.get("submitted") is not True and (
+                self.purpose == "message" or doc.get("handover_state") != "completed")
         return self.expected and (not _confirmed(doc) or doc.get("session_id") == self.previous)
 
     def failure(self):
+        if (self.reopened or self.signalled) and self.purpose == "message":
+            return ("Auggie conversation %s was reopened for a waiting message, which it has not taken; "
+                    "the message is given back. To go on with the conversation, start a supervisor on "
+                    "it:\n%s" % (self.conversation, reopen_line(self.conversation)))
         if self.reopened or self.signalled:
             return ("Auggie conversation %s was asked for its handover, and none is recorded. "
                     "To ask it again, start a supervisor on it:\n%s"
@@ -768,4 +1018,6 @@ class AuggieAdapter:
         """Whether the supervisor, as it stops, has to name what this launch was started for."""
         if self.signalled:
             return True
+        if self.purpose == "message" and self.reopened and self.expected:
+            return self.unconfirmed(read_meter(self.key, env) or {})
         return bool((self.reopened or self.source) and self.unconfirmed(read_meter(self.key, env) or {}))
