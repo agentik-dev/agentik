@@ -967,7 +967,8 @@ def test_r2_f1_a_good_stderr_gets_the_line_whole(two, tmp_path, script, form):
     p, ids = launched(beta, alpha, tmp_path, form, script)
     assert (p.returncode, p.stdout) == (0, ids[0] + "\n") and len(ids) == 1
     assert p.stderr == (f"line send: box of {os.path.realpath(alpha)}: no session registered. "
-                        "The recipient can check agentik session line inbox\n")
+                        "Only Claude sessions register today, and a session of another host "
+                        "takes the message at its next prompt. The recipient can check agentik session line inbox\n")
 
 
 def test_receipt_denied_then_retried(two, capsys, monkeypatch):
