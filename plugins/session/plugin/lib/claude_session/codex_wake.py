@@ -151,10 +151,12 @@ def _work(launch, work):
 
 
 def bounded(launch) -> bool:
-    """n880: whether the chain's wakes for lines and results have four an hour. An unattended
-    chain has no person at it, so Session ADR 28 sets it no limit (design/71 section 5); ready
-    work keeps its own (`codex_work.Count.why_not`). The one place where such a limit would go."""
-    return launch.get("unattended") is not True
+    """n880: whether the chain's wakes for lines and results have four an hour. Every launch
+    without --wake-work has them, attended or not, as main holds (review 12, D1). Only an
+    unattended launch with it has none, by Session ADR 28, which is not accepted: the owner is
+    asked, and until the answer it stands as built. Ready work keeps its own limits
+    (`codex_work.Count.why_not`). The one place where such a limit would go."""
+    return not (launch.get("unattended") is True and launch.get("wake_work") is True)
 
 
 def digest(name, launch, idle) -> str:

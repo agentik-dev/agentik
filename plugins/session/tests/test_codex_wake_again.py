@@ -37,12 +37,12 @@ def shown(sup):
 
 def cycle(s, a, b, at, n):
     """One line sent, and the wake for it, if one is offered, accepted and its turn ended."""
-    lid = send(b, a, f"w{n}")
+    send(b, a, f"w{n}")
     said = s.poll(at=at)
     if said:
         accept(s, f"w-{n}")
-        assert lines._move(lines.box(state(), s.cwd) / f"{lid}.json",
-                           lines.box(state(), s.cwd) / lines.TAKEN)
+        for p in lines._oldest(lines.box(state(), s.cwd)):      # the hook shows each
+            assert lines._move(p, lines.box(state(), s.cwd) / lines.TAKEN)
         s.poll(at=at + 1)
         s.record.end(f"w-{n}", "clean", s.sent()["digest"], at=at + 2)
         s.prompted(f"w-{n}")
@@ -109,3 +109,24 @@ def test_a_handled_reply_is_not_offered_again(sup, two):
     for x in (3, 603, 3700, 24 * 3600):
         assert sup.poll(at=t + x) is None
     assert len(sup.fx.queued) == 1
+
+
+# ---- item 2: four an hour for every launch without --wake-work ------------------------------
+
+@pytest.mark.parametrize("alone", [False, True], ids=["attended", "unattended"])
+def test_a_launch_without_wake_work_has_four_an_hour(two, plain, alone):
+    a, b = two
+    s = Sup(a, "alpha-codex", T1)
+    s.doc["unattended"] = alone
+    (s.home / "launch.json").write_text(json.dumps(s.doc))
+    t = time.time() + 120
+    said = [cycle(s, a, b, t + n * 8 * MIN, n) for n in range(7)]
+    assert len(s.fx.queued) == 4 and said[-1] is None, (said, s.whys)
+    assert "this session had its four wakes of the last hour" in s.whys
+
+
+def test_the_bound_docstring_says_who_is_asked():
+    assert codex_wake.bounded({"unattended": True})
+    assert codex_wake.bounded({"wake_work": True})
+    assert not codex_wake.bounded({"unattended": True, "wake_work": True})
+    assert "owner" in codex_wake.bounded.__doc__

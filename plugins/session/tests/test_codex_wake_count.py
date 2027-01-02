@@ -122,7 +122,9 @@ def test_a_supervisor_started_again_goes_on_counting(two, plain, kind):
 
 
 @pytest.mark.parametrize("kind", KINDS)
-def test_an_unattended_chain_has_no_bound_for_lines_over_a_respawn(two, plain, kind):
+def test_an_unattended_chain_has_no_bound_for_lines_over_a_respawn_with_wake_work_alone(
+        two, plain, kind):
+    """Review 12, D1: without --wake-work the four hold, attended or not, as main holds them."""
     a, b = two
     s = launch(kind, a)
     s.doc["unattended"] = True
@@ -132,7 +134,10 @@ def test_an_unattended_chain_has_no_bound_for_lines_over_a_respawn(two, plain, k
     respawn(s, kind, unattended=True)
     send(b, a, "one more word")
     said = s.poll(at=at + 6 * MIN)
-    assert said and "waiting line" in said and len(s.fx.queued) == 5, s.whys
+    if kind == "plain":
+        assert said is None and len(s.fx.queued) == 4 and "four wakes" in s.whys[-1]
+    else:
+        assert said and "waiting line" in said and len(s.fx.queued) == 5, s.whys
 
 
 def test_the_count_of_a_launch_that_did_not_opt_in_is_the_chains(two, plain):
