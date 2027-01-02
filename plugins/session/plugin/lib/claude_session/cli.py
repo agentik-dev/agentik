@@ -3295,6 +3295,30 @@ def _line_wait(root, env) -> int:
     return waiter.wait(root, payload, env) if isinstance(payload, dict) else 0
 
 
+def _line_wake(root, env, args) -> int:
+    """design/73 section 4: `line wake take` and `return`, for a supervisor. One JSON object on
+    stdout; 2 for a usage error, 1 where a `return` is not written."""
+    from . import line_wake
+    why = line_wake.usage(getattr(args, "conversation", None), getattr(args, "supervisor", None),
+                          getattr(args, "began", None), args.wake)
+    if why:
+        print(f"line wake {args.wake_act}: {why}", file=sys.stderr)
+        return 2
+    if args.wake_act == "take":
+        got = line_wake.take(root, env, args.dir, args.conversation, int(args.supervisor),
+                             args.began, args.wake, args.profile)
+        print(json.dumps(got), flush=True)
+        return 0
+    try:
+        back = line_wake.give_back(root, args.dir, args.wake)
+    except (OSError, line_wake._Late) as e:
+        print(f"line wake return: the record of wakes is not written ({type(e).__name__})",
+              file=sys.stderr)
+        return 1
+    print(json.dumps({"form": line_wake.FORM, "returned": back}), flush=True)
+    return 0
+
+
 def cmd_line(args) -> int:
     """`agentik session line send|list|inbox|show|close|wait` (packet in3-line): a pointer under the
     state root, never a file of a checkout. Codex uses the shell's working directory.
@@ -3314,6 +3338,8 @@ def cmd_line(args) -> int:
     try:
         if verb == "wait":
             return _line_wait(root, env)
+        if verb == "wake":
+            return _line_wake(root, env, args)
         if verb == "send":
             def wrote(lid, ptr):                # lr3 A2: the id alone, then how they stand
                 print(lid, flush=True)
@@ -4815,6 +4841,20 @@ def build_parser() -> argparse.ArgumentParser:
     lc.add_argument("--note", metavar="TEXT")
     lsub.add_parser("wait", description="What the hooks run in the background: wait for a "
                     "line and wake the idle session (lines.wake).")     # ux9 R1: unlisted
+    lk = lsub.add_parser("wake", description="For a supervisor (design/73): judge a wake of "
+                         "an idle Auggie session, or give one back.")   # unlisted, as `wait`
+    ksub = lk.add_subparsers(dest="wake_act", required=True, metavar="take|return")
+    kt = ksub.add_parser("take", description="Record a wake where a line is due; one JSON object.")
+    kt.add_argument("--host", required=True, choices=("auggie",))
+    kt.add_argument("--dir", required=True)
+    kt.add_argument("--conversation", required=True)
+    kt.add_argument("--supervisor", required=True, metavar="PID")
+    kt.add_argument("--began", required=True, metavar="START")
+    kt.add_argument("--wake", required=True, metavar="WAKEID")
+    kt.add_argument("--profile", metavar="NAME")
+    kr = ksub.add_parser("return", description="Give a wake back by its ID; one JSON object.")
+    kr.add_argument("--dir", required=True)
+    kr.add_argument("--wake", required=True, metavar="WAKEID")
     ln.set_defaults(func=cmd_line)
 
     rk = sub.add_parser("reconcile", help="the reconciler's detectors when due "
