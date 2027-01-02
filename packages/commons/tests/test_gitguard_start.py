@@ -8,7 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from agentik_core import gitguard  # noqa: E402
 
-READ = ["--no-lazy-fetch", "-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false",
+READ = ["-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false",
         "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
         "-c", "log.showSignature=false"]
 
@@ -32,7 +32,7 @@ class Argv(unittest.TestCase):
 
     def test_an_owner_commit_keeps_the_owner_signing_and_hooks(self):
         argv = gitguard.git_argv("/w", ["commit", "-m", "x"], owner=True)
-        self.assertEqual(argv, ["git", "-C", "/w", "--no-lazy-fetch",
+        self.assertEqual(argv, ["git", "-C", "/w",
                                 "-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false",
                                 "-c", "log.showSignature=false", "commit", "-m", "x"])
         self.assertNotIn("commit.gpgSign=false", argv)
@@ -74,6 +74,16 @@ class Env(unittest.TestCase):
     def test_a_kept_name_outside_the_list_is_refused(self):
         with self.assertRaises(ValueError):
             gitguard.git_env(self.BASE, keep=("GIT_AUTHOR_NAME",))
+
+    def test_no_global_option_newer_than_git_2_38(self):
+        """A git before 2.44 refuses `--no-lazy-fetch` (129): no start passes an option."""
+        for owner in (False, True):
+            argv = gitguard.git_argv("/w", ["status"], owner=owner)
+            self.assertEqual([a for a in argv[1:] if a.startswith("--")], [])
+
+    def test_a_read_asks_no_remote_through_the_environment(self):
+        self.assertEqual(gitguard.git_env(self.BASE)["GIT_NO_LAZY_FETCH"], "1")
+        self.assertEqual(gitguard.git_env({"GIT_NO_LAZY_FETCH": "0"})["GIT_NO_LAZY_FETCH"], "1")
 
     def test_no_environment_reads_the_process(self):
         import os

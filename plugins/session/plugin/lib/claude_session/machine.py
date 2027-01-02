@@ -708,7 +708,8 @@ def _git(probe, folder, *args):
     config runs no command; no `GIT_*` from the caller, so the read is of `folder`. D1's settings
     (`gitguard.git_argv`): git refuses a planted folder of a repository's shape (way W1)."""
     from agentik_core import gitguard
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = dict({k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+               GIT_NO_LAZY_FETCH="1")                       # git 2.44; an older git ignores it
     return probe.run(gitguard.git_argv(folder, [*GIT_READ, *args]), env=env)
 
 

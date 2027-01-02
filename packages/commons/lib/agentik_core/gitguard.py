@@ -19,6 +19,11 @@ GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FI
 # Design D1 (b). `safe.bareRepository=explicit` has git refuse a folder of a repository's shape
 # found by discovery below a tree's top (way W1): no config of it is read. It does not refuse a
 # `.git` file that names a planted folder (way W2), which needs the registered top (slice 3).
+# The oldest git each needs: `-C` 1.8.5, `-c` 1.7.2, `safe.bareRepository` 2.38,
+# `core.fsmonitor=false` as a boolean 2.36, `core.hooksPath` 2.9, `commit.gpgSign` 2.0,
+# `log.showSignature` 2.10. An older git ignores a setting it does not know; it refuses a global
+# option it does not know (129), so no start passes one newer than 2.38: `--no-lazy-fetch` (2.44)
+# is the environment's `GIT_NO_LAZY_FETCH=1` instead (`git_env`), which an older git ignores.
 GIT_READ_SETTINGS = ("safe.bareRepository=explicit", "core.fsmonitor=false",
                      "core.hooksPath=/dev/null", "commit.gpgSign=false", "log.showSignature=false")
 # A commit written for the owner keeps the owner's signing and hooks.
@@ -33,7 +38,6 @@ def git_argv(folder, args, owner=False):
     cmd = ["git"]
     if folder is not None:
         cmd += ["-C", os.fspath(folder)]
-    cmd.append("--no-lazy-fetch")
     for setting in GIT_OWNER_SETTINGS if owner else GIT_READ_SETTINGS:
         cmd += ["-c", setting]
     cmd.extend(args)
@@ -42,12 +46,16 @@ def git_argv(folder, args, owner=False):
 
 def git_env(env=None, keep=()):
     """A copy of `env` (the process's where None) without `GIT_LOCATION_VARS`, but for the
-    names in `keep`, which the caller sets on purpose. A name outside the list is refused."""
+    names in `keep`, which the caller sets on purpose. A name outside the list is refused.
+    `GIT_NO_LAZY_FETCH=1` (git 2.44; an older git ignores it): a read asks no remote for a
+    missing object in a partial clone."""
     stray = set(keep) - set(GIT_LOCATION_VARS)
     if stray:
         raise ValueError("not a git location variable: " + ", ".join(sorted(stray)))
     base = os.environ if env is None else env
-    return {k: v for k, v in base.items() if k not in GIT_LOCATION_VARS or k in keep}
+    out = {k: v for k, v in base.items() if k not in GIT_LOCATION_VARS or k in keep}
+    out["GIT_NO_LAZY_FETCH"] = "1"
+    return out
 
 
 def _has(folder, name):

@@ -134,7 +134,9 @@ def test_machine_imports_the_standard_library_alone():
         elif isinstance(node, ast.ImportFrom):
             assert node.level == 0, "a relative import reaches the plugin"
             seen.add(node.module)
-    assert seen and seen <= STDLIB, seen - STDLIB
+    # Commons' one git start (row s1-git-embedded-bare-repository), vendored in every bundle;
+    # nothing of the plugin itself.
+    assert seen and seen - {"agentik_core"} <= STDLIB, seen - STDLIB - {"agentik_core"}
     assert not any("claude_session" in s for s in seen)
 
 
@@ -552,7 +554,8 @@ def test_an_inherited_git_dir_does_not_move_the_read(tmp_path, monkeypatch):
         assert argv[:3] == ["git", "-C", argv[2]], argv
         assert "safe.bareRepository=explicit" in argv and "core.hooksPath=/dev/null" in argv
         assert machine.GIT_READ[0] in argv, argv
-        assert env is not None and not any(k.startswith("GIT_") for k in env)
+        assert env is not None and env.get("GIT_NO_LAZY_FETCH") == "1"
+        assert not any(k.startswith("GIT_") for k in env if k != "GIT_NO_LAZY_FETCH")
     status = [argv for argv, _ in gits if "status" in argv]
     assert status and all(tuple(a[-4:]) == machine.GIT_STATUS for a in status)
 
