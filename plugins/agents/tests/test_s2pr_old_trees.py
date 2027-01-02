@@ -217,6 +217,84 @@ class LeftTest(Planted, al25.Resume):
         self.unmarked(plant)
 
 
+# -- review 7, F1: a folder above the worktree moved and linked -------------------------------------
+
+class MovedTest(Planted, al25.Resume):
+    """The repository's folder, or the home above it, moved and a link left at its old path, with
+    no worker's code in between: the worktree is still the lane's and is read; a worktree that is
+    itself replaced, by a link or otherwise, still is not."""
+
+    lost_run, left, status = LeftTest.lost_run, LeftTest.left, LeftTest.status
+
+    def moved(self, path):
+        os.rename(path, path + "-moved")
+        os.symlink(path + "-moved", path)
+
+    def read_by_both(self, tree):
+        put(tree, "cut.txt")
+        new, info = self.plan()
+        (note,) = info["notes"]
+        self.assertEqual(note["cut"], ["cut.txt"], note["note"])
+        self.assertNotIn("not read", note["note"])
+        self.assertEqual(new["shards"][0]["from"], self.sha("c1-02"))
+        (found,) = self.left()
+        self.assertEqual((found["worktree"], found["paths"], found["refused"]),
+                         (tree, ["cut.txt"], False))
+        self.assertNotIn("unread", found)
+        self.assertEqual(len(found["lines"]), 2)
+        self.assertIn("worktree left: %s; changed: cut.txt" % tree, self.status())
+
+    def refused_by_both(self, tree):
+        """Refused, for whichever reason: these read so before the fix and after it."""
+        _new, info = self.plan()
+        (note,) = info["notes"]
+        self.assertEqual(note["cut"], [])
+        self.assertIn("; its old worktree ", note["note"])
+        self.assertIn(" was not read: ", note["note"])
+        (found,) = self.left()
+        self.assertEqual((found["paths"], found["refused"]), ([], True))
+        self.assertIn("Run no git in that folder", found["unread"])
+        self.unmarked(tree, control=False)
+
+    def test_the_repositorys_folder_moved_and_linked_is_read(self):
+        tree = self.lost_run()
+        self.moved(self.repo)
+        self.read_by_both(tree)
+
+    def test_the_home_moved_and_linked_is_read(self):
+        tree = self.lost_run()
+        self.moved(self.home)
+        self.read_by_both(tree)
+
+    def test_a_worktree_replaced_by_a_link_after_the_move_is_not_read(self):
+        tree = self.lost_run()
+        self.moved(self.repo)
+        shutil.move(tree, tree + ".old")
+        os.symlink(self.planted(), tree)
+        self.refused_by_both(tree)
+        self.unmarked(tree)
+
+    def test_another_repository_at_the_old_path_is_not_read(self):
+        tree = self.lost_run()
+        os.rename(self.repo, self.repo + "-moved")
+        shutil.copytree(self.repo + "-moved", self.repo, symlinks=True)
+        self.mark = os.path.join(self.root, "mark-planted")     # the copy names the program
+        self.git("config", "filter.mark.clean", "touch %s; cat" % shlex.quote(self.mark))
+        put(self.repo, os.path.join(".git", "info", "attributes"), "* filter=mark\n")
+        put(tree, "planted.txt")
+        self.refused_by_both(tree)
+        self.unmarked(tree)
+
+    def test_a_planted_git_file_after_the_move_is_not_read(self):
+        tree = self.lost_run()
+        self.moved(self.repo)
+        plant = self.planted()
+        os.remove(os.path.join(tree, ".git"))
+        put(tree, ".git", "gitdir: %s\n" % os.path.join(plant, ".git"))
+        self.refused_by_both(tree)
+        self.unmarked(tree)
+
+
 # -- item 5: the trial --------------------------------------------------------------------------------
 
 class TrialTest(Planted, al23.Several):

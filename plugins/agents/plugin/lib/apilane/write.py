@@ -531,12 +531,18 @@ def known(rec, got):
     object as read back, where that is this worktree's; else with none, so `same` refuses it. An
     identity `rec` itself names is never taken: a helper's turn writes its `run.json`. A volume's
     device number is the machine's own start's and not kept over a restart, so each folder is held
-    by its inode alone: a folder of another device at the same path would need a mount."""
+    by its inode alone: a folder of another device at the same path would need a mount. Each
+    path is resolved now, on both sides, so a folder above the worktree that was moved and linked
+    since is the same place (review 7, F1); the worktree's own last name is kept as written, so a
+    link put in its place is still `same`'s to refuse."""
     rec = bare(rec)
+
+    def here(path):
+        return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
     try:
         ident, tree = dict(got[IDENT]), rec["worktree"]
-        at = os.path.join(os.path.realpath(os.path.dirname(tree)), os.path.basename(tree))
-        if got["repo"] != rec["repo"] or ident["top"] != at:
+        if (os.path.realpath(got["repo"]) != os.path.realpath(rec["repo"])
+                or here(ident["top"]) != here(tree)):
             return rec
         for key, _what in IDENT_FOLDERS:
             _dev, ino = ident[key + "_id"]
