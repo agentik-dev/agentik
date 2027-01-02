@@ -904,7 +904,9 @@ class ReopenTest(HarnessBase):
         self.assertEqual(sent, [signal.SIGTERM])
 
     def test_a_client_that_goes_on_gets_no_second_signal(self):
-        code, _, err = self.run_host({"stays": True, "lives": 2})
+        # It ends after the signal is outlived: within OUTLIVED_SECONDS it would be reopened.
+        with mock.patch.object(auggie_session, "OUTLIVED_SECONDS", 0.5):
+            code, _, err = self.run_host({"stays": True, "lives": 2})
         self.assertEqual(code, 0, err)
         self.assertEqual(len(self.starts()), 1)
         self.assertEqual(err.count("went on after the signal"), 1)
@@ -912,11 +914,16 @@ class ReopenTest(HarnessBase):
         self.assertIn("--reopen " + SID, err)
 
     def test_a_prompt_just_before_the_signal(self):
-        """Its event takes the mark away, and the client still ends: the conversation is named."""
-        code, _, err = self.run_host({"prompt_at_the_end": True, "slow": 0.3})
-        self.assertEqual(code, 0)
-        self.assertEqual(len(self.starts()), 1)
-        self.assertIn("agentik harness session --host auggie --reopen " + SID, err)
+        """Its event takes the mark away, and the client still ends within OUTLIVED_SECONDS of the
+        signal: the reopening goes on (design/73 section 6 step 1, refute-73b F3). Until batch 0101-4
+        this test claimed that the client ended and none was started, and the conversation was named."""
+        code, _, err = self.run_host({"prompt_at_the_end": True, "slow": 0.3}, {"lives": 0})
+        self.assertEqual(code, 0, err)
+        first, second = self.starts()
+        self.assertEqual(second["args"][-1], auggie_session.HANDOVER_REQUEST)
+        self.assertEqual(err.count("went on after the signal"), 1)
+        self.assertNotIn("--reopen", err)
+        self.assertEqual(self.records()[1]["submitted"], True)
 
     def test_an_event_between_the_two_looks(self):
         self.sup = None

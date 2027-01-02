@@ -24,6 +24,9 @@ from .yaml_lite import find_git_top, preferences_or_defaults
 
 LAUNCH = "AGENTIK_AUGGIE_LAUNCH"
 START_TIMEOUT = 30
+# A client that ends this soon after the signal is reopened, whatever event came between; after this
+# time the signal counts as outlived (design/73, section 6 step 1).
+OUTLIVED_SECONDS = 30
 IDLE_SECONDS = 300
 # The host ends a hook after 8 seconds, so two runs of one event land within that time.
 REPEAT_SECONDS = 8
@@ -576,6 +579,7 @@ class AuggieAdapter:
         self.before = []
         self.log = None
         self.signalled = False
+        self.signalled_at = None
         self.told = set()
         # What a reopening is for, `handover` or `message`, and the text that it sends (design/73,
         # section 6 step 3). Only a reopening for the handover marks the two requests as made.
@@ -708,13 +712,19 @@ class AuggieAdapter:
             patch_meter(self.key, {"reopening": None}, env=supervisor.env, create=False)
             supervisor.say("It is not reopened: %s." % (refusal[1] if refusal else "it has changed since"))
             return False
-        self.signalled = True
+        self.signalled, self.signalled_at = True, supervisor.clock()
         self.conversation = told["conversation"]
         try:
             child.send_signal(signal.SIGTERM)
         except OSError:
             pass
         return True
+
+    def follows(self, doc, now):
+        """Whether the client that got the signal and has ended is followed by the reopening: its mark
+        stands, or it ended within OUTLIVED_SECONDS of the signal, whatever event came between."""
+        return bool(self.signalled and (doc.get("reopening") or self.signalled_at is not None
+                                        and now - self.signalled_at <= OUTLIVED_SECONDS))
 
     def lives_on(self, env):
         """Whether an event since the signal shows that the client goes on."""

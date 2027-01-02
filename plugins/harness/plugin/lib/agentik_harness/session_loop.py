@@ -811,7 +811,7 @@ class SessionSupervisor(object):
                     self._term.err.write(self.adapter.unfollowed(meter))
                     return 128 - rc if rc < 0 else rc
                 if meter.get("handover_state") != "completed":
-                    if self.adapter.signalled and meter.get("reopening"):
+                    if self.adapter.follows(meter, self.clock()):
                         self.args = self.adapter.reopen(meter["session_id"], self.adapter.log, meter,
                                                       self.adapter.purpose, self.adapter.text)
                         continue
