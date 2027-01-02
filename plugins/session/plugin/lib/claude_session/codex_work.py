@@ -34,6 +34,7 @@ IDLE_FOR = 1800.0                   # s since the last turn ended before ready w
 NO_PROGRESS = 2
 MOST_IDLE = 8
 COUNT, TYPED, COMMITTED = "wake-work.json", "wake-typed.json", "wake-commit.json"
+UNREAD = "wake-work.unread.json"    # a COUNT that could not be read, set aside (review 12, F2)
 _START = re.compile(r"\[agentik chain [A-Za-z0-9._-]+ [0-9a-f]{16}\]\Z")    # codex_chain.tag
 # Ready work is marked so (fix brief 5, item 1): the word READY in capitals and a colon, at the
 # line's opening after its markup and a leading RESPAWN mark. Anything else is no ready work.
@@ -337,7 +338,7 @@ class Count:
         self.home, self.issued, self.idle_turn = home, issued, idle
         self.act = _digest(ready(line))
         self.commit = _left(home / COMMITTED)
-        held = codex_wake.read_json(home / COUNT)
+        held = _read(home)
         self.doc = d = _whole(held) if held is not None else _fresh(issued)
         before = json.dumps(d)
         self._settle(launch, _left(home / TYPED))
@@ -415,7 +416,7 @@ def spent(home, at, now) -> bool:
     started again go on counting. `at` is the thread's own record in `wakes/`, a part of the
     same count, read so that the wakes kept before COUNT held them count too. Raises where
     COUNT cannot be read."""
-    held = codex_wake.read_json(home / COUNT)
+    held = _read(home)
     kept = [v for v, _ in _whole(held)["at"]] if held is not None else []
     return waiter._spent(kept + [v for v in at if v not in kept], now)
 
@@ -423,10 +424,30 @@ def spent(home, at, now) -> bool:
 def stamp(home, issued, now):
     """A wake of a launch that did not opt in: kept in COUNT as a launch that did keeps it, a
     wake of stage 1. Raises OSError or ValueError where it cannot be."""
-    held = codex_wake.read_json(home / COUNT)
+    held = _read(home)
     d = _whole(held) if held is not None else _fresh(issued)
     _stamp(d, 1, now)
     store.write_private(home / COUNT, json.dumps(d))
+
+
+def _read(home):
+    """COUNT as it is held, None where there is none; a ValueError that names it where it cannot
+    be read."""
+    try:
+        held = codex_wake.read_json(home / COUNT)
+        return held if held is None else _whole(held)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError(f"{COUNT} cannot be read ({type(exc).__name__})") from None
+
+
+def aside(home) -> bool:
+    """A launch without --wake-work: COUNT, which cannot be read, under UNREAD, once, so that the
+    hour is counted from the thread's record and COUNT begins again (review 12, F2)."""
+    try:
+        os.replace(home / COUNT, home / UNREAD)
+    except OSError:
+        return False
+    return True
 
 
 def _digest(act):

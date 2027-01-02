@@ -130,3 +130,42 @@ def test_the_bound_docstring_says_who_is_asked():
     assert codex_wake.bounded({"wake_work": True})
     assert not codex_wake.bounded({"unattended": True, "wake_work": True})
     assert "owner" in codex_wake.bounded.__doc__
+
+
+# ---- item 3: a count that cannot be read -----------------------------------------------------
+
+@pytest.mark.parametrize("torn", ["", "{", "[]", '{"at": [1, 2]}', "x" * 5000])
+def test_a_torn_count_without_wake_work_is_set_aside_once(two, plain, torn):
+    a, b = two
+    s = Sup(a, "alpha-codex", T1)
+    (s.home / codex_work.COUNT).write_text(torn)
+    send(b, a)
+    said = s.poll()
+    assert said.startswith("a wake is offered for 1 waiting line") and len(s.fx.queued) == 1
+    assert codex_work.COUNT in said and codex_work.UNREAD in said
+    assert (s.home / codex_work.UNREAD).read_text() == torn
+    assert json.loads((s.home / codex_work.COUNT).read_text())["at"]
+    assert all(codex_work.UNREAD not in (w or "") for w in s.whys)
+
+
+def test_a_torn_count_is_counted_from_the_threads_record(two, plain):
+    a, b = two
+    s = Sup(a, "alpha-codex", T1)
+    now = time.time() + 120
+    f = waiter._wakes_file(state(), s.cwd, T1)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"session": T1, "at": [now - 60 * n for n in range(1, 5)], "ids": []}))
+    (s.home / codex_work.COUNT).write_text("{")
+    send(b, a)
+    assert s.poll(at=now) is None and not s.fx.queued
+    assert [w for w in s.whys if w.startswith("this session had its four wakes of the last hour; ")
+            and w.endswith("the hour is counted from the thread's own record")]
+
+
+def test_a_torn_count_with_wake_work_stays_closed_and_is_named(sup, two):
+    a, b = two
+    (sup.home / codex_work.COUNT).write_text("{")
+    send(b, a)
+    assert sup.poll() is None and not sup.fx.queued
+    assert any(codex_work.COUNT in w for w in sup.whys)
+    assert not (sup.home / codex_work.UNREAD).exists()

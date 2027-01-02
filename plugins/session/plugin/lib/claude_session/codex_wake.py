@@ -444,6 +444,7 @@ class Offers:
         self.marked = None          # the turn ended by an error whose marker was written here
         self.took = None            # the offer accepted last, `over` once its turn has ended
         self.late = None            # an offer no longer out, of which a copy may still arrive
+        self.note = None            # a count set aside at this look, said with what it came to
 
     def busy(self):
         """The watch saw a turn open."""
@@ -471,7 +472,9 @@ class Offers:
             return self.judge(chain, now)
         if self.deaf and self._typed(chain, record):
             self.deaf = False
-        return self._offer(chain, record, now)
+        said = self._offer(chain, record, now)
+        note, self.note = self.note, None
+        return note if said is None else f"{said}; {note}" if note else said
 
     def _offer(self, chain, record, now):
         """One offer where a line waits and nothing holds it, else why not, once for each reason
@@ -612,8 +615,20 @@ class Offers:
             return "the terminal cannot be asked when a key was last pressed"
         if quiet < QUIET:
             return "a key was pressed in the last five minutes"
-        if bounded(_launch(chain)) and codex_work.spent(
-                chain.home, waiter._wakes(chain.state, checkout, thread)["at"], now):
+        if not bounded(launch := _launch(chain)):
+            return None
+        at = waiter._wakes(chain.state, checkout, thread)["at"]
+        try:
+            full = codex_work.spent(chain.home, at, now)
+        except ValueError as exc:
+            if launch.get("wake_work") is True:     # its limits are in that file: it stays closed
+                return f"{exc}, and it holds this launch's limits"
+            if not codex_work.aside(chain.home):
+                return f"{exc}, and it cannot be set aside"
+            self.note = (f"{exc}: it is set aside as {codex_work.UNREAD}, and the hour is counted "
+                         "from the thread's own record")
+            full = waiter._spent(at, now)
+        if full:
             return "this session had its four wakes of the last hour"
         return None
 
