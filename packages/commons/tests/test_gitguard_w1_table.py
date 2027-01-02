@@ -71,13 +71,17 @@ VERBS = {
     "worktree list": ["worktree", "list", "--porcelain"],
     "add": ["add", "--", "a.txt", "b.txt"],
     "commit": ["commit", "-q", "-a", "-m", "planted"],
+    "worktree add": ["worktree", "add", "-q", "--detach", "{wt}", "HEAD"],
 }
+# The owner's verbs (commit's commit, unattended's `worktree add`) take the owner's settings and
+# an environment that may fetch (`git_env(owner=True)`: no GIT_NO_LAZY_FETCH); the reads too.
+OWNER_VERBS = {"commit", "worktree add"}
 STDIN = {"hash-object": b"a.txt\n"}
 # Verbs git starts outside any repository where it refuses the folder: they read no config of it.
 GENTLE = {"hash-object", "diff --no-index"}
-# A plant no verb of the callers runs, with the control's reason; its cells still run.
-NO_VERB = {"filter.x.smudge": "smudge runs where git writes the work tree (checkout, reset), "
-                              "a verb no caller of this slice starts"}
+# A plant no verb of the callers runs, with the control's reason; its cells still run. None is
+# left: smudge runs where git writes the work tree, and unattended's `worktree add` does.
+NO_VERB = {}
 
 
 class W1Table(unittest.TestCase):
@@ -163,15 +167,19 @@ class W1Table(unittest.TestCase):
         open_rows = []
         for name in PLANTS:
             fired = []
-            for verb, args in VERBS.items():
+            for verb, form in VERBS.items():
                 folder = self.planted(name)
+                args = [a.format(wt=folder.parent / "wt") for a in form]
                 _, ran = self.start(["git", "-C", str(folder), *args], self.env, folder, verb)
                 if ran:
                     fired.append(verb)
-                for owner in (False, True) if verb == "commit" else (False,):
+                for owner in (False, True) if verb in OWNER_VERBS else (False,):
                     folder = self.planted(name)
+                    args = [a.format(wt=folder.parent / "wt") for a in form]
                     argv = gitguard.git_argv(str(folder), args, owner=owner)
-                    p, ran = self.start(argv, gitguard.git_env(self.env), folder, verb)
+                    env = gitguard.git_env(self.env, owner=owner)
+                    self.assertEqual("GIT_NO_LAZY_FETCH" in env, not owner)
+                    p, ran = self.start(argv, env, folder, verb)
                     with self.subTest(plant=name, verb=verb, owner=owner):
                         self.assertFalse(ran, p.stderr)
                         if verb in GENTLE:
