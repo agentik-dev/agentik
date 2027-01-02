@@ -3308,7 +3308,9 @@ def cmd_line(args) -> int:
     start = None if text is not None else lines.here(env)   # in5t R2: a text names no sender
     # Keep one private sender identity across send, inbox, show and close, even
     # when the Codex process inherited the outer session's environment.
-    by = env.get("CODEX_THREAD_ID") or env.get("CLAUDE_CODE_SESSION_ID")
+    # design/73 section 4 item 3: an Auggie session by its conversation, where neither is set.
+    by = env.get("CODEX_THREAD_ID") or env.get("CLAUDE_CODE_SESSION_ID") \
+        or env.get("AUGMENT_CONVERSATION_ID")
     try:
         if verb == "wait":
             return _line_wait(root, env)
