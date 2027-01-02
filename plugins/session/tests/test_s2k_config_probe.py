@@ -1,6 +1,7 @@
 """Row s2-config-key-older-launcher, the finding: a successor whose own code refuses the
 user's file (a broken YAML). Its SessionStart hook resolves nothing; the probe reads what
-it says and whether the edit gate and the helper push check still deny."""
+it says and whether the edit gate and the helper push check still deny, in a checkout whose
+CLAUDE.md arms the push rule (review 1)."""
 from __future__ import annotations
 
 import os
@@ -11,6 +12,8 @@ from claude_session import hooks
 from test_g2b_gates import _bash, _decision, _payload
 
 SID = "s2k-probe-0001"
+ARMED = ("# A checkout\n\n5. **Pushes.** The session pushes.\n"
+         "36. **Commits.** Commit by explicit path.\n")
 
 
 def _git(folder, *words):
@@ -31,7 +34,7 @@ def _probe(name, text, tmp_path, monkeypatch, capsys):
     _git(repo, "init", "-q", "-b", "main")
     (repo / ".claude").mkdir()
     (repo / ".claude" / "edit-gates").write_text("CLAUDE.md\n")
-    (repo / "CLAUDE.md").write_text("member\n")
+    (repo / "CLAUDE.md").write_text(ARMED)
     _git(repo, "add", ".claude/edit-gates", "CLAUDE.md")
     _git(repo, "commit", "-q", "-m", "the list")
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
@@ -56,5 +59,5 @@ def test_the_guards_deny_as_on_a_good_file_and_the_error_goes_to_stderr_alone(
     good = _probe("control", "# nothing set\n", tmp_path / "a", monkeypatch, capsys)
     bad = _probe("broken", "helpers: {wait: on\n", tmp_path / "b", monkeypatch, capsys)
     assert [d[0] for d in bad[:3]] == [d[0] for d in good[:3]], (good[:3], bad[:3])
-    assert bad[0][0] == "deny" and bad[2][0] == "deny"
+    assert bad[0][0] == "deny" and bad[1][0] == "deny" and bad[2][0] == "deny"
     assert "SessionStart resolved nothing" in bad[3] and "helpers" not in bad[4]
