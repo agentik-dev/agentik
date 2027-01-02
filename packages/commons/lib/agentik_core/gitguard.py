@@ -1,4 +1,5 @@
-"""Git selection from independent registration or for a store identity read.
+"""The one git start's arguments and environment (design D1), and git selection from
+independent registration or for a store identity read.
 
 The store's identity lookup has no independently registered common directory.
 It keeps Git's checkout discovery, including separate metadata and linked worktrees.
@@ -14,6 +15,39 @@ GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FI
                      "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
                      "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
                      "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_ATTR_SOURCE")
+
+# Design D1 (b). `safe.bareRepository=explicit` has git refuse a folder of a repository's shape
+# found by discovery below a tree's top (way W1): no config of it is read. It does not refuse a
+# `.git` file that names a planted folder (way W2), which needs the registered top (slice 3).
+GIT_READ_SETTINGS = ("safe.bareRepository=explicit", "core.fsmonitor=false",
+                     "core.hooksPath=/dev/null", "commit.gpgSign=false", "log.showSignature=false")
+# A commit written for the owner keeps the owner's signing and hooks.
+GIT_OWNER_SETTINGS = ("safe.bareRepository=explicit", "core.fsmonitor=false",
+                      "log.showSignature=false")
+
+
+def git_argv(folder, args, owner=False):
+    """The argument list of one git start: `-C folder` unless it is None, then D1 (b)'s
+    settings, then `args`. `owner` is for a call that writes a commit for the owner.
+    Starts nothing, so each caller keeps its own timeout, output and failure policy."""
+    cmd = ["git"]
+    if folder is not None:
+        cmd += ["-C", os.fspath(folder)]
+    cmd.append("--no-lazy-fetch")
+    for setting in GIT_OWNER_SETTINGS if owner else GIT_READ_SETTINGS:
+        cmd += ["-c", setting]
+    cmd.extend(args)
+    return cmd
+
+
+def git_env(env=None, keep=()):
+    """A copy of `env` (the process's where None) without `GIT_LOCATION_VARS`, but for the
+    names in `keep`, which the caller sets on purpose. A name outside the list is refused."""
+    stray = set(keep) - set(GIT_LOCATION_VARS)
+    if stray:
+        raise ValueError("not a git location variable: " + ", ".join(sorted(stray)))
+    base = os.environ if env is None else env
+    return {k: v for k, v in base.items() if k not in GIT_LOCATION_VARS or k in keep}
 
 
 def _has(folder, name):
