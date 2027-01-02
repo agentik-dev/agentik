@@ -847,6 +847,12 @@ class AuggieAdapter:
                  "--supervisor", str(os.getpid()), "--began", str(found["began"]), "--wake", wake["id"]]
         kind, answer = ask_wake(self.session_bin, words + (
             ["--profile", self.profile] if self.profile else []), env)
+        if kind == "no" and answer.get("why") == "busy":
+            # Session's take ran out of its time, which can fall after its record is written:
+            # given back by its name as after a late answer, with no line said. An unknown ID
+            # does nothing there.
+            self.give_back(supervisor)
+            return False
         if kind in ("no", "verb"):
             patch_meter(self.key, {"wake": None}, env=env, create=False)
             why = answer.get("why") if answer else "verb"

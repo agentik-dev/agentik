@@ -258,6 +258,19 @@ class WakeLookTest(LaunchCase):
                 self.assertEqual(len(self.said), 1, "a reason is said once in a launch")
                 mock.patch.stopall()
 
+    def test_busy_is_given_back_as_a_late_answer_and_says_nothing(self):
+        # Batch 0102-1 item 4: Session's take answers busy when its 3.5 seconds run out, which can
+        # fall after its record is written; the wake is given back by its name, with no line said.
+        self.answers(take=["busy", "busy"])
+        self.assertFalse(self.adapter.signal(self.sup))
+        take, back = acts(self)
+        self.assertEqual(back, ["line", "wake", "return", "--dir", self.repo, "--wake", take[-1]])
+        self.assertEqual((self.sup.child.sent, self.said), ([], []))
+        self.assertNotIn("wake", self.doc())
+        self.now += 30
+        self.assertFalse(self.adapter.signal(self.sup))
+        self.assertEqual((len(acts(self, "take")), len(acts(self, "return")), self.said), (2, 2, []))
+
     def test_a_return_that_fails_is_tried_again(self):
         self.answers(take=["torn", "none"], **{"return": ["fail"]})
         self.assertFalse(self.adapter.signal(self.sup))
