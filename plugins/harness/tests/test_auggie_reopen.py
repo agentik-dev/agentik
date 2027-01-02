@@ -1100,6 +1100,16 @@ class ReopenTest(HarnessBase):
         doc = self.records()[0]
         self.assertEqual((doc["session_id"], doc["submitted"]), (SID, True))
 
+    def test_reopen_beside_a_start_prompt(self):
+        """`agentik session run` sets `run.prompt` for every start; the reopening's text goes alone."""
+        _auggie_host.write_log(self.home, os.getcwd(), FULL)
+        os.environ["TEST_PLAN"] = json.dumps([{"done": True, "lives": 0}])
+        os.environ["AGENTIK_START_PROMPT"] = "Read the newest charter."
+        code, _, err = self.run_cli("session", "--host", "auggie", "--reopen", SID)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual([call["args"] for call in self.starts()],
+                         [["--session", self.log_path(), auggie_session.HANDOVER_REQUEST]])
+
     def test_reopen_that_is_not_confirmed(self):
         _auggie_host.write_log(self.home, os.getcwd(), FULL)
         os.environ["TEST_PLAN"] = json.dumps([{"prompt": False, "lives": 0}])
