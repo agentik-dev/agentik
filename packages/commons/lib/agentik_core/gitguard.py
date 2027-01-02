@@ -74,6 +74,26 @@ def _shape(folder):
         _has(folder, "commondir") or _has(folder, "objects") and _has(folder, "refs"))
 
 
+def standalone_bare(folder):
+    """Whether a caller that names `folder` with `--git-dir` (design D4) names the bare
+    repository git itself would enter by the folder: its own shape, as `_shape` has it, with no
+    `.git` entry there (a folder, a file or a broken link), no `commondir`, owned by this user
+    (`--git-dir` passes over git's ownership check), and no checkout or repository above it, as
+    `identity_read` judges. False where any of it cannot be read: the folder is then not named,
+    and git refuses a planted one under `safe.bareRepository=explicit`."""
+    try:
+        real = os.path.realpath(folder)
+        if not _shape(real) or _has(real, ".git") or _has(real, "commondir"):
+            return False
+        source = os.lstat(real)
+        if source.st_uid != os.getuid():
+            return False
+        literal, enclosed = _context(folder, real, source)
+    except (OSError, ValueError):
+        return False
+    return not (literal or enclosed)
+
+
 class RegistrationRefused(Exception):
     """The registered paths do not identify one working checkout."""
 

@@ -491,11 +491,14 @@ class GitLate(Exception):
 def _git(cwd, *args, named=False) -> subprocess.CompletedProcess:
     """D1's settings (row s1-git-embedded-bare-repository): git refuses a planted folder of a
     repository's shape (way W1). `worktree add` keeps the owner's hooks, as a commit does.
-    `named`: `cwd` is the run's repository, which the owner names; where it is itself a bare
-    repository, the call names it with `--git-dir` (D4), as the base entered it by folder."""
+    `named`: `cwd` is the run's repository, which the owner names; where it is a bare repository
+    git itself would enter by the folder, and nothing encloses it (`gitguard.standalone_bare`),
+    the call names it with `--git-dir` (D4), as the base entered it by folder. A shape planted at
+    a checkout's top or below it is never named, and git refuses one it finds below a top."""
     from agentik_core import gitguard
     owner = args[0] == "worktree"      # `worktree add` may fetch a blob in a partial clone
-    lead = ("--git-dir=" + os.path.abspath(cwd),) if named and _bare_repo(cwd) else ()
+    bare = named and gitguard.standalone_bare(cwd)
+    lead = ("--git-dir=" + os.path.abspath(cwd),) if bare else ()
     argv = gitguard.git_argv(str(cwd), lead + args, owner=owner)
     limit = gitinfo.WRITE_TIMEOUT if args[0] in SLOW_VERBS else gitinfo._TIMEOUT
     try:
@@ -503,12 +506,6 @@ def _git(cwd, *args, named=False) -> subprocess.CompletedProcess:
                                timeout=limit)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(argv, LATE, "", "git timed out")
-
-
-def _bare_repo(repo) -> bool:
-    """The folder itself holds a repository's shape, `HEAD` with `objects` and `refs`: a bare
-    repository. A checkout holds `.git` there, and a linked worktree a `.git` file."""
-    return all(os.path.lexists(os.path.join(repo, n)) for n in ("HEAD", "objects", "refs"))
 
 
 def _out(cwd, *args) -> str | None:
