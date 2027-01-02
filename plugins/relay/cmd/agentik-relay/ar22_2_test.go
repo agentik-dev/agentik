@@ -4,14 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/agentik-dev/agentik-relay/internal/night"
+	"github.com/agentik-dev/agentik-relay/internal/testport"
 )
 
 // lockPortEnv hands this test binary's lock port to the children it
@@ -22,26 +21,16 @@ const lockPortEnv = "AR22_2_RELAY_LOCK_PORT"
 // testLockPort is this test binary's lock port (TestMain).
 var testLockPort int
 
-// handed is every port freeLockPort has handed out: a built binary's
-// never repeats another's (the e2e cases run in parallel).
-var handed sync.Map
-
-// freeLockPort is a free 127.0.0.1 port, never one handed out before; 0
-// (an invalid linked port: the binary refuses, never the account's) when
-// none is found.
+// freeLockPort is a lock port of its own for a built binary, never one
+// given before (testport.Free; the e2e cases run in parallel); 0 (an
+// invalid linked port: the binary refuses, never the account's) when none
+// is found.
 func freeLockPort() int {
-	for range 16 {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return 0
-		}
-		port := l.Addr().(*net.TCPAddr).Port
-		l.Close()
-		if _, dup := handed.LoadOrStore(port, true); !dup {
-			return port
-		}
+	port, err := testport.Free()
+	if err != nil {
+		return 0
 	}
-	return 0
+	return port
 }
 
 // useTestLockPort (TestMain) points night.LockPort at a free port, or at

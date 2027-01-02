@@ -384,7 +384,7 @@ Conventions §4 binds: every invariant is one named test, and a runtime guard to
 - `TestAR24_0_HomeNotSymlink`: `<state>/home` a symlink (to a dir holding a dead pid's home) or a file is `unpinned-tool`, nothing swept through it (ADV14-10's sweep).
 - `TestAR24_1_Pyenv`: the account's `PYENV_ROOT/version` and a committed `.python-version` name an interpreter the sitting wrote, a fake `pyenv` on the start PATH, a fixture Makefile with this repo's `PY :=` line verbatim: `PY` is still the pinned `bin/python3` (ADV14-1, review-adv14 test 2).
 - `TestAR24_1_EnvHasNoPyenv`: no `bin/pyenv` link, even with `pyenv` on the start PATH, and no `PYENV_ROOT` in the pinned env; `python3` is still the interpreter `pyenv` named at start.
-- `TestAR24_2_WildcardAndGowork`: while the lock is held (a free port of 49152 or above), a `:P`, `0.0.0.0:P` or `[::]:P` listener fails to bind; a `go.work` above the fresh clone naming a missing dir changes no gate line's exit (ADV14-3, -4, review-adv14 test 3).
+- `TestAR24_2_WildcardAndGowork`: while the lock is held (a free port of 10000 to 19999), a `:P`, `0.0.0.0:P` or `[::]:P` listener fails to bind; a `go.work` above the fresh clone naming a missing dir changes no gate line's exit (ADV14-3, -4, review-adv14 test 3).
 - `TestAR24_2_WildcardHeld`: each wildcard listener, `SO_REUSEADDR` as python's `http.server`, fails while the lock is held; after release `127.0.0.1:P` and all three are free (ADV14-4).
 - `TestAR24_2_GoworkOff`: the pinned env carries `GOWORK=off`: under a `go.work`, `go env GOWORK` reads `off` (ADV14-3).
 - `TestAR24_3_TmuxDropsSitting`: a fake tmux through `OSTmux.LookPath` writes its env for `has-session`, `new-session` and `new-window`: no `RELAY_ROW`, no `CLAUDE*`; `RELAY_DEVICE_VERBS` passes (ADV14-5).

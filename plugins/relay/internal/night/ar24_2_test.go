@@ -7,24 +7,18 @@ import (
 	"testing"
 
 	"github.com/agentik-dev/agentik-relay/internal/night"
+	"github.com/agentik-dev/agentik-relay/internal/testport"
 )
 
-// freePort is a TCP port of 49152 or above, free on 127.0.0.1 when asked.
+// freePort is a free TCP port of 10000 to 19999, this test's own
+// (testport.Free).
 func freePort(t *testing.T) int {
 	t.Helper()
-	for i := 0; i < 50; i++ {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		port := l.Addr().(*net.TCPAddr).Port
-		l.Close()
-		if port >= 49152 {
-			return port
-		}
+	port, err := testport.Free()
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("no free port of 49152 or above")
-	return 0
+	return port
 }
 
 // wildcards are the binds ADV14-4 planted beside a held 127.0.0.1:P.
