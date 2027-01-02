@@ -212,3 +212,42 @@ def test_a_dry_runs_screen_refusal_raises_the_landings_red(box, monkeypatch):
         land.dry_check(box.root, str(box.path), str(box.tree), "work", box.sha, box.sha,
                        True, False)
     assert (got.value.step, got.value.code) == ("settle", 1)
+
+
+# ---- review 1, O7 and O8: a repo not the suite, with a `stamp` rule, main moved on ---------
+
+PARITY = {
+    "no gates": (None, {"f": "x\n"}, {"g": "y\n"}, True),
+    "main edits a gated file": ("shared.txt", {"f": "x\n"}, {"shared.txt": "main\n"}, True),
+    "main gates a file and edits it": (None, {"f": "x\n"}, {".claude/edit-gates": "shared.txt\n",
+                                                           "shared.txt": "main\n"}, True),
+    "main renames a gated file": ("shared.txt", {"f": "x\n"},
+                                  {"shared.txt": None, "moved.txt": "base\n"}, True),
+    "the branch edits a gated file": ("shared.txt", {"shared.txt": "branch\n"}, {"g": "y\n"},
+                                      False),
+    "main gates the branch's file": (None, {"f": "x\n"}, {".claude/edit-gates": "f\n"}, False),
+}
+
+
+@pytest.mark.parametrize("case", list(PARITY))
+def test_the_screen_refuses_what_a_stamping_landing_refuses_alone(tmp_path, monkeypatch, case):
+    """The landing merges main and stamps before its settle; the screen reads the head as it is,
+    and answers as the landing does in each case."""
+    from test_land4_ready import Crate
+    gated, work, moves, lands = PARITY[case]
+    c = Crate(tmp_path)
+    if gated:
+        c.on_main({".claude/edit-gates": gated + "\n"}, "gate " + gated)
+        c.git(c.tree, "merge", "-q", "--no-edit", "main")
+    sha = c.work(work)
+    c.on_main(moves)
+    for name in ("HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL",
+                 "GIT_CONFIG_NOSYSTEM"):
+        monkeypatch.setenv(name, c.env[name])
+    try:
+        screened = land.check_screen(str(c.tree)) is None
+    except land.Red as red:
+        screened = False
+        assert (red.step, red.code) == ("settle", 1)
+    rc, out, err = c.land(sha)
+    assert (screened, rc == 0) == (lands, lands), (out, err)
