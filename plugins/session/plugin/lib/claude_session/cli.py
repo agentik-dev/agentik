@@ -3520,9 +3520,12 @@ def cmd_gate(args) -> int:
             return _gate_within_wait(root, e, within)
         return _gate_wait(root, e["id"], None, False) if args.wait else 0
     if args.check and not args.in_job:                   # n914: the landing's screen first
+        began = time.monotonic()
         screened = _gate_screen(args.repo)
         if screened is not None:
             return screened
+        if within is not None:                           # review 1, F1: its time is the caller's
+            within = max(0.0, within - (time.monotonic() - began))
     busy_box: list = []
     now = time.time()
     slot_key = gate.repo_key(os.path.realpath(args.repo)) \

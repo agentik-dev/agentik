@@ -1475,30 +1475,102 @@ def kept_for_run(root, tree):
 
 
 SCREEN_FAILED = "the settle screen failed, and the landing screens again"
+SCREEN_LIMIT = 120          # review 1, F1: the screen's settle, in seconds, scaled by nothing
+
+# The screen's child: the landing's own `require_settle`, of the runner this process imports,
+# on the settle.py the parent named; one JSON line on stdout, what it answered.
+_SCREEN_CHILD = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from agentik_runner import land
+script, repo, tip, base = sys.argv[2:6]
+land.settle_script = lambda: script
+try:
+    land.require_settle(repo, tip, base)
+    said = {"accept": True}
+except land.Red as red:
+    said = {"step": red.step, "code": red.code, "note": red.note or ""}
+sys.stdout.write(json.dumps(said) + "\\n")
+"""
+
+
+class ScreenError(Exception):
+    """The screen's own error, which refuses nothing: its words."""
+
+
+def screen_require(repo, tip, base, limit=None):
+    """n914 and review 1's F1: `agentik_runner.land.require_settle(repo, tip, base)`, the
+    landing's own function on settle.py beside the runner, run in a child of its own process
+    group, so that one past `limit` seconds (`SCREEN_LIMIT`) is ended with its children. None
+    where settle accepts; the landing's `Red` as `require_settle` raises it; `ScreenError` where
+    the child ran past the limit or gave no answer. The landing's own settle is unbounded as
+    before; this bound is the screen's alone."""
+    import json
+    import subprocess
+    import sys
+    limit = SCREEN_LIMIT if limit is None else limit
+    script = _runner.settle_script()
+    if not script:
+        raise ScreenError("no settle.py beside the runner")
+    lib = os.path.dirname(os.path.dirname(os.path.abspath(_runner.__file__)))
+    err = sys.stderr
+    try:
+        err.fileno()
+    except (AttributeError, OSError, ValueError):
+        err = sys.__stderr__      # settle's stderr needs a descriptor; a caller's capture has none
+    if err is not None:
+        err.flush()
+    p = subprocess.Popen((sys.executable or "/usr/bin/python3", "-I", "-c", _SCREEN_CHILD, lib,
+                          script, repo, tip, base), cwd=repo, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=err or subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+    try:
+        out, _ = p.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        _end_group(p)
+        raise ScreenError("settle ran past %s s, so it and its children were ended" % limit)
+    except BaseException:
+        _end_group(p)
+        raise
+    try:
+        said = json.loads(out.decode("utf-8", "replace").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        said = None
+    if not isinstance(said, dict):
+        raise ScreenError("the screen's child exit %s gave no answer" % p.returncode)
+    if said.get("accept") is True:
+        return None
+    raise Red(str(said.get("step")), int(said.get("code") or 0), str(said.get("note") or ""))
+
+
+def _end_group(p):
+    """The screen's child and every process of its group, ended and reaped."""
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    if p.stdout is not None:
+        p.stdout.close()
+    p.wait()
 
 
 def settle_screen(repo, head, main):
     """n914: the landing's settle on `<main>..<head>` in `repo`, by the landing's own function
-    (`agentik_runner.land.require_settle`), which starts settle.py beside the runner and git;
-    nothing of the branch's own code. None where it accepts; the landing's `Red` where settle
-    refuses (exit 1); else the words of the screen's own error, which refuses nothing."""
-    import sys
-    held = sys.stderr
+    (`screen_require`, bounded), which starts settle.py beside the runner and git; nothing of
+    the branch's own code. None where it accepts; the landing's `Red` where settle refuses
+    (exit 1); else the words of the screen's own error, which refuses nothing, a settle past
+    `SCREEN_LIMIT` among them."""
     try:
-        held.fileno()
-    except (AttributeError, OSError, ValueError):
-        sys.stderr = sys.__stderr__     # settle's stderr needs a descriptor; a caller's capture has none
-    try:
-        _runner.require_settle(repo, head, main)
+        screen_require(repo, head, main)
     except Red as red:
         if red.step == "settle" and red.code == 1:
             raise
         said = " | ".join(ln for ln in (red.note or "").splitlines() if ln.strip())
         return "%s exit %d: %s" % (red.step, red.code, said[:400] or "no words")
+    except ScreenError as err:
+        return str(err)
     except Exception as err:                            # noqa: BLE001 - the landing screens
         return "%s: %s" % (type(err).__name__, err)
-    finally:
-        sys.stderr = held
     return None
 
 

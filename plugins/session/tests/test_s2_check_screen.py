@@ -4,6 +4,9 @@ refusal queues nothing and exits as the landing would; an error of the screen sa
 check is queued. Main checked on itself, a detached head and no settle.py behave as before; a
 kept or open check answers as before. Every repo and queue is under the test's temp roots; the
 runner is served in process with a fake machine (`gate.Fx`)."""
+import os
+import time
+
 import pytest
 
 from claude_session import gate, land
@@ -29,13 +32,36 @@ def refused_branch(b):
 def spy(monkeypatch, effect=None):
     calls = []
 
-    def fake(repo, tip, base):
+    def fake(repo, tip, base, limit=None):
         calls.append((repo, tip, base))
         if effect is not None:
             raise effect
-        return "c" * 40
-    monkeypatch.setattr(land._runner, "require_settle", fake)
+    monkeypatch.setattr(land, "screen_require", fake)
     return calls
+
+
+def slow_settle(tmp_path, monkeypatch, limit):
+    """A settle.py beside the runner that starts a child and outlives `limit`; the child's pid
+    in `kid`."""
+    kid = tmp_path / "kid"
+    script = tmp_path / "settle.py"
+    script.write_text("import subprocess, sys, time\n"
+                      "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                      "open(%r, 'w').write(str(p.pid))\n"
+                      "time.sleep(60)\n" % str(kid))
+    monkeypatch.setattr(land._runner, "settle_script", lambda: str(script))
+    monkeypatch.setattr(land, "SCREEN_LIMIT", limit)
+    return kid
+
+
+def gone(pid):
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
 
 
 # ---- gate run <worktree> --check ------------------------------------------------------------
@@ -55,6 +81,50 @@ def test_the_screen_is_the_landings_function_on_main_and_the_head(box, monkeypat
     rc, out, err = run("gate", "run", str(box.tree), "--check")
     assert rc == 0 and out.startswith("queued ") and box.count() == 1, err
     assert calls == [(str(box.tree.resolve()), box.sha, box.main())]
+
+
+def test_the_screen_runs_the_landings_require_settle_in_its_child(box, tmp_path, monkeypatch):
+    script = tmp_path / "settle.py"
+    script.write_text("print('settle: accepted, no tree line')\n")
+    monkeypatch.setattr(land._runner, "settle_script", lambda: str(script))
+    why = land.check_screen(str(box.tree))
+    assert why.startswith("settle exit 2: settle exited 0 and named no tree"), why
+
+
+def test_a_settle_past_the_limit_is_ended_with_its_children_and_queues(box, tmp_path,
+                                                                        monkeypatch):
+    kid = slow_settle(tmp_path, monkeypatch, 1)
+    began = time.monotonic()
+    rc, out, err = run("gate", "run", str(box.tree), "--check")
+    assert time.monotonic() - began < 30
+    assert rc == 0 and out.startswith("queued ") and box.count() == 1, (out, err)
+    said = [ln for ln in err.splitlines() if "settle screen failed" in ln]
+    assert said == ["gate run --check: the settle screen failed, so the check is queued and the "
+                    "landing screens again: settle ran past 1 s, so it and its children were "
+                    "ended"], err
+    assert gone(int(kid.read_text()))
+
+
+def test_the_limit_is_120_s_scaled_by_nothing(monkeypatch):
+    monkeypatch.setenv("AGENTIK_TEST_TIME_FACTOR", "50")
+    assert land.SCREEN_LIMIT == 120
+
+
+@pytest.mark.parametrize("within,most", [("10", 9), ("1", 0)])
+def test_under_within_the_screens_time_counts_and_an_id_is_printed(box, tmp_path, monkeypatch,
+                                                                   within, most):
+    idle(monkeypatch)
+    slow_settle(tmp_path, monkeypatch, 1)
+    waited = []
+    real = gate.wait
+
+    def wait(root, gid, **kw):
+        waited.append(kw.get("timeout"))
+        return real(root, gid, **kw)
+    monkeypatch.setattr(gate, "wait", wait)
+    rc, out, err = run("gate", "run", str(box.tree), "--check", "--within", within)
+    assert rc == gate.QUEUED and queued_id(out), (out, err)
+    assert len(waited) == 1 and waited[0] <= most, waited
 
 
 def test_an_accepted_branch_is_queued_as_before(box):
