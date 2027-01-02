@@ -1359,7 +1359,10 @@ hang-up the launcher writes nothing more to the terminal).
   The checkpoint refuses, exit 2 and nothing written, a charter that
   `git status --porcelain` reads as modified, staged or untracked: `<file> is
   not committed; commit it first: <the same line>`. With `--commit` a tracked charter passes,
-  an untracked one never. A failed Git read holds a dated charter.
+  an untracked one never. A failed Git read holds a dated charter. The checkout is the
+  one git finds from the charter's folder: an exported `GIT_DIR` or `GIT_WORK_TREE` does
+  not choose it. A bare repository itself is not read as a checkout (git refuses it, which
+  is a failed read and no evidence of its head), while its linked worktrees are read as before.
   Legacy free-form paths keep the unknown-status warning. An exit line left uncommitted leaves main dirty, and holds every
   sibling that merges only into a clean main.
 

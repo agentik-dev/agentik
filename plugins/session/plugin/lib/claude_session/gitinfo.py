@@ -55,10 +55,11 @@ def run_git(argv, *, timeout=None, grace=None, **kwargs) -> subprocess.Completed
 
 def _start(workdir: str, args) -> tuple[list, dict]:
     """The argv and environment of a read in a session's folder (row s1-git-embedded-bare-
-    repository, D1): `safe.bareRepository=explicit` has git refuse a folder of a repository's
-    shape that a worker planted below the top (way W1), so the caller answers as for a folder
-    that is no checkout, and no program the planted config names runs. A `.git` file rewritten to
-    name a planted folder (way W2) is not closed by this: slice 3 names the registered top."""
+    repository, D1): `safe.bareRepository=explicit` has git refuse a bare repository's shape
+    that git would enter by the folder (way W1), so that the planted config of that folder runs
+    none of its programs; `_status` and `path_state` read the refusal as unknown. This closes
+    W1 alone: a nested `.git` folder is read as a checkout and its config is trusted (slice 3,
+    D2), and a `.git` file rewritten to name a planted folder (way W2) is not closed either."""
     from agentik_core import gitguard     # the hook's bundle; never at the module's import
     return gitguard.git_argv(workdir, args), gitguard.git_env()
 
