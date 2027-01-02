@@ -1116,13 +1116,18 @@ def cmd_charter(args) -> int:
             _die(f"charter open: this session's record names {holds}, still open (no exit "
                  f"line); close it first (charter close {holds}), open in a worktree of your "
                  "own, or take the record on purpose with charter open --replace", 2)
+        # design/71 section 5: under --wake-work the file says which launch of which chain
+        # opened it, and only the one this launch and thread opened is adopted.
+        mark = _chain_mark(d)
+        if mark and path is not None and not _adopt_marked(path, mark):
+            path = None
         if path is None:
             rc, top = gitinfo._git(cwd, "rev-parse", "--show-toplevel")
             rc2, head = gitinfo._git(cwd, "rev-parse", "--short", "HEAD")
             path = charter.open(d, args.args[0], section,
                                 head.strip() if rc2 == 0 else None,
                                 repo=os.path.basename(top.strip()) if rc == 0 else None,
-                                row=row)
+                                row=row, chain=_chain_row(mark))
         _record_charter(path, section,
                         replaced=str(holds) if holds is not None else None)
         print(path)
@@ -1945,6 +1950,29 @@ def _record_charter(path, section: dict, replaced: str | None = None) -> None:
               file=sys.stderr)
 
 
+def _chain_mark(d) -> str | None:
+    """design/71 section 5: in the Codex thread of a chain started with --wake-work, the value of
+    the `chain` row that a charter opened in `d` gets, for the wakes of the chain's work
+    (`codex_work.mark`); None everywhere else."""
+    if not _in_codex(os.environ):
+        return None
+    from . import codex_work
+    return codex_work.mark(os.environ, d)
+
+
+def _chain_row(mark):
+    """The `chain` row's value for a charter's name, of `mark`; None where there is no mark."""
+    if not mark:
+        return None
+    from . import codex_work
+    return lambda name: codex_work.value(mark, name)
+
+
+def _adopt_marked(path, mark) -> bool:
+    from . import codex_work
+    return codex_work.adopt(path, mark)
+
+
 def _recorded_charter(key: str = "path") -> str | None:
     """Packet S54 R2: the path `charter open` recorded in this sitting's session dir
     (`sessions/<sid>/charter.json`), read only with a valid session id and outside a helper;
@@ -2381,7 +2409,8 @@ def cmd_checkpoint(args) -> int:
         if not args.respawn and not rel:
             if getattr(args, "pending_gate", ()):
                 _die("checkpoint --pending-gate needs a Codex charter", 2)
-            commit()
+            from . import codex_work
+            codex_work.committed(os.environ, commit())
         else:
             try:
                 codex_chain.checkpoint(os.environ, os.getcwd(), paths, rel, commit,
@@ -2721,6 +2750,11 @@ def _run_codex(args) -> int:
         return 0 if doc["ok"] else 1
     if unattended and given:
         _die("unattended Codex does not accept host overrides", 2)
+    wake_work = getattr(args, "wake_work", False)
+    if wake_work:
+        from . import codex_wake
+        if not codex_wake.enabled(env, cwd):
+            _die(f"{RUN}: --wake-work needs wake.codex: on (and lines.wake), and it is off here", 2)
     why = codex_chain.refusal(given, env, where=False)
     if why:
         _die(f"{RUN}: {why}", 2)
@@ -2740,8 +2774,10 @@ def _run_codex(args) -> int:
         _die(f"{RUN}: {e}", 2)
     text = codex_chain.prompt(sect["run"]["prompt"])
     # Unattended work travels in the environment. Only interactive starts
-    # append the separator and chain tag to this text.
-    length = len(text) + (0 if unattended else 1 + len(codex_chain.tag(name)))
+    # append the separator and chain tag to this text. Fix brief 5, item 2: the chain puts
+    # READY_WORK first in each generation's text with --wake-work, so it is in the count.
+    told = codex_chain.READY_WORK if wake_work else ""
+    length = len(told) + len(text) + (0 if unattended else 1 + len(codex_chain.tag(name)))
     style = getattr(args, "style", None)
     offer = False
     if style:
@@ -2774,7 +2810,7 @@ def _run_codex(args) -> int:
                 _die(str(e), 2)
             print(shlex.join(codex_chain.command(program, options, codex_ready.START)))
             return 0
-        print(codex_chain.dry_line(program, given, text, env, name))
+        print(codex_chain.dry_line(program, given, told + text, env, name))
         return 0
     original = None
     if getattr(args, "rex_driver", False) and not unattended and not args._ux_flags.get("no_input"):
@@ -2791,8 +2827,8 @@ def _run_codex(args) -> int:
     supervisor = codex_chain.Chain(
         name, given, text, resolver.state_dir(env), codex_chain.Effects(),
         lambda: chain.run_guards(cwd, env, flags, manual), cwd=cwd, charter_dir=d,
-        flags=flags, unattended=unattended, style=style, offer_style=offer,
-        argv=["agentik", "session", *restart])
+        flags=flags, unattended=unattended, style=style, offer_style=offer, wake_work=wake_work,
+        by_hand=manual, argv=["agentik", "session", *restart])
     code = supervisor.run()
     # A forwarded hangup or termination can return success. Check the actual
     # termination and wait status after the chain has restored the terminal.
@@ -2971,7 +3007,8 @@ def cmd_run(args, extra_env=None, writes=True) -> int:
     if getattr(args, "preview", False):
         from . import preview
         if (args.claude_args or args.rejoin is not None or args.style or args.rex_driver
-                or args.dry_run or args.diagnose or args.unattended or args.chain is not None
+                or args.dry_run or args.diagnose or args.unattended or args.wake_work
+                or args.chain is not None
                 or any(getattr(args, k, None) is not None for k in resolver.RESPAWN_KEYS)):
             _die("--preview checks automatic selection only. Use --harness and optional --profile", 2)
         host = args.host or "claude"
@@ -3013,6 +3050,8 @@ def cmd_run(args, extra_env=None, writes=True) -> int:
             _die("--style requires --harness codex or --harness agy", 2)
         if args.unattended or args.diagnose:
             _die("--style is unsupported with --unattended or --diagnose", 2)
+    if getattr(args, "wake_work", False) and args.host != "codex":
+        _die("--wake-work requires --harness codex", 2)
     if getattr(args, "host", None) == "codex":          # row s2-codex-respawn K1
         return _run_codex(args)
     if getattr(args, "unattended", False) or getattr(args, "diagnose", False):
@@ -4599,6 +4638,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "within 24 h)")
     rn.add_argument("--unattended", action="store_true",
                     help="require verified Codex guards and disable prompts")
+    rn.add_argument("--wake-work", action="store_true",
+                    help="with --harness codex and wake.codex: on, wake the idle session for the "
+                         "one reply or gate result its Next act waits for, and for ready work")
     rn.add_argument("--diagnose", action="store_true",
                     help="print read-only Codex readiness checks, without launching")
     rn.add_argument("--harness", "--host", dest="host", choices=("claude", "codex", "agy", "auggie"),

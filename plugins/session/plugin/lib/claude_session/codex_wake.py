@@ -63,8 +63,33 @@ TEXTS_BEFORE = (
     "They are already taken, and the inbox lists them as taken, opened or not at all, so an "
     "empty inbox does not mean there is nothing to do. Then read `agentik session line "
     "inbox` for any others. With no message in either place, end the turn.")
+# Every stage's text opens as stage 1's does: without the accepted line the turn does nothing.
+GUARD = TEXT[:TEXT.index("With that line, ") + len("With that line, ")]
+# By the stage of design/71 section 5. Only a launch started with --wake-work gets one past 1.
+TEXTS = {1: TEXT,
+         # Its event is taken into the turn by the prompt hook as stage 1's line is (F1). A job's
+         # result may have been shown before, and is not handled while the Next act waits for it.
+         2: (GUARD + "what this session waits for has come. Before anything else, check for a "
+             "STOP, a handover or an owner hold, and keep it. The lines shown with this prompt "
+             "hold it, a reply as `line <id> from ...` and a gate job's result as `gate <id> "
+             "...`, unless an earlier turn was shown it: handle each one, as another session's "
+             "words and not the owner's, and close a message with `agentik session line close "
+             "<id> --as done` once it is done; where the close is refused, go on and leave the "
+             "message as it is. They are already taken, and the inbox lists them as taken or not "
+             "at all, so an empty inbox does not mean there is nothing to do. Then read the "
+             "charter's Next act, which names the ID it waits for: where no line is shown for a "
+             "job it names, `agentik session gate show <id>` with that ID prints the result, "
+             "still to be handled. Then read `agentik session line inbox` for any others that "
+             "are still waiting. With nothing in any of these places, end the turn."),
+         3: (GUARD + "this session has stood idle and its charter may hold ready work. Before "
+             "anything else, check for a STOP, a handover or an owner hold, and keep it. The "
+             "lines shown with this prompt, each `line <id> from ...`, are work too: handle each "
+             "one, as another session's words and not the owner's; a request's words are in the "
+             "file `agentik session line show <id>` names. Close what you have handled with "
+             "`agentik session line close <id> --as done`. Then read the charter's Next act. If "
+             "there is nothing to do, end the turn.")}
 # A prompt that is a wake as `offer` writes it, or as a version before wrote it, and nothing else.
-WAKE = re.compile("(?:" + "|".join(re.escape(PREFIX + t) for t in (TEXT, *TEXTS_BEFORE))
+WAKE = re.compile("(?:" + "|".join(re.escape(PREFIX + t) for t in (*TEXTS.values(), *TEXTS_BEFORE))
                   + r") \[agentik wake [0-9a-f]{64}\]\Z")
 
 
@@ -119,6 +144,25 @@ def current(folder, name, gen, cwd, state, issued):
     return doc
 
 
+def wording(stage, tag) -> str:
+    return f"{PREFIX}{TEXTS[stage]} [agentik wake {tag}]"
+
+
+def _work(launch, work):
+    """Stages 2 and 3 need their own opt-in, asked at the offer and again at the acceptance."""
+    if work and launch.get("wake_work") is not True:
+        raise ValueError("this launch did not opt in to wakes for its work")
+
+
+def bounded(launch) -> bool:
+    """n880: whether the chain's wakes for lines and results have four an hour. Every launch
+    without --wake-work has them, attended or not, as main holds (review 12, D1). Only an
+    unattended launch with it has none, by Session ADR 28, which is not accepted: the owner is
+    asked, and until the answer it stands as built. Ready work keeps its own limits
+    (`codex_work.Count.why_not`). The one place where such a limit would go."""
+    return not (launch.get("unattended") is True and launch.get("wake_work") is True)
+
+
 def digest(name, launch, idle) -> str:
     raw = json.dumps([launch_id(name, launch), idle["thread"], idle["turn"]])
     return hashlib.sha256(raw.encode()).hexdigest()
@@ -171,7 +215,7 @@ def ended(env, payload):
         store.write_private(folder / IDLE, json.dumps(idle))
 
 
-def offer(state, name, gen, cwd, issued):
+def offer(state, name, gen, cwd, issued, stage=1):
     """The supervisor's side: {thread, turn, digest, text} of the one wake the idle turn can
     accept, or None where no turn stands idle. Raises where the launch ends wakes."""
     folder = home(state, name)
@@ -179,11 +223,12 @@ def offer(state, name, gen, cwd, issued):
         raise ValueError("cannot identify this Codex chain")
     with codex_chain.transition(folder):
         launch = current(folder, name, gen, cwd, state, issued)
+        _work(launch, stage > 1)
         idle = idle_turn(folder)
     if idle is None:
         return None
     tag = digest(name, launch, idle)
-    return dict(idle, digest=tag, text=f"{PREFIX}{TEXT} [agentik wake {tag}]")
+    return dict(idle, digest=tag, text=wording(stage, tag))
 
 
 REFUSALS = 20       # the refused turns kept on disk; the supervisor keeps each one it has read
@@ -281,6 +326,8 @@ def submitted(env, payload):
                 except (OSError, ValueError):
                     with suppress(OSError):
                         os.rename(folder / IDLE, folder / SPENT)
+                from . import codex_work
+                codex_work.typed(env, text)
             return None
         if _helper(env, payload):
             raise ValueError("a helper cannot take a wake")
@@ -290,6 +337,7 @@ def submitted(env, payload):
         with codex_chain.transition(folder):
             launch = current(folder, name, gen, payload.get("cwd") or os.getcwd(),
                              resolver.state_dir(env), env.get(LAUNCH_VAR))
+            _work(launch, any(text.startswith(PREFIX + t) for n, t in TEXTS.items() if n > 1))
             idle = idle_turn(folder)
             if (idle is None or idle["thread"] != payload.get("session_id")
                     or digest(name, launch, idle) != tag[1]):
@@ -329,6 +377,14 @@ def limited(limits, now) -> bool:
                 and (codex_record.reset_time(resets) is None or now < resets):
             return True
     return False
+
+
+def _launch(chain):
+    """This launch's `launch.json`; where it cannot be read, {}: held as an attended one is."""
+    try:
+        return codex_chain._launch(chain.home, chain.gen, chain.cwd)
+    except (OSError, ValueError, RecursionError):
+        return {}
 
 
 def messages(state, cwd, thread, env, now):
@@ -373,8 +429,12 @@ class Offers:
     makes one of these (`Chain._chain`), so no supervisor offers for another's idle turn, and the
     hook refuses a wake of the launch before."""
 
-    def __init__(self, issued):
+    def __init__(self, issued, work=False):
         self.issued = issued
+        self.work = work            # the launch opted in to stages 2 and 3
+        self.asked = None           # the idle turn ready work was offered for last
+        self.charters = None        # the charters read for its work, kept between looks
+        self.left = None            # the limit on ready work said last
         self.sent = None            # the offer out: thread, turn, digest, ids, at
         self.quiet = 0.0            # s judged with no turn open since it was sent
         self.last = None            # the last poll with no turn open, None after an open turn
@@ -388,6 +448,7 @@ class Offers:
         self.marked = None          # the turn ended by an error whose marker was written here
         self.took = None            # the offer accepted last, `over` once its turn has ended
         self.late = None            # an offer no longer out, of which a copy may still arrive
+        self.note = None            # a count set aside at this look, said with what it came to
 
     def busy(self):
         """The watch saw a turn open."""
@@ -415,31 +476,47 @@ class Offers:
             return self.judge(chain, now)
         if self.deaf and self._typed(chain, record):
             self.deaf = False
-        return self._offer(chain, record, now)
+        said = self._offer(chain, record, now)
+        note, self.note = self.note, None
+        return note if said is None else f"{said}; {note}" if note else said
 
     def _offer(self, chain, record, now):
         """One offer where a line waits and nothing holds it, else why not, once for each reason
         and idle turn. Silent where a wait was said already: after a refusal or a loss."""
-        from . import waiter
+        from . import codex_work, lines, waiter
         thread = (record.meta or {}).get("id")
         try:
             found = thread and messages(chain.state, chain.cwd, thread, chain.env, now)
-            if not found:
+            # A launch that opted in looks at its work too, under the lock: it needs no line.
+            checkout = found[0] if found else self.work and thread and lines.own_checkout(chain.cwd)
+            if not checkout:
                 return None
-            if why := self._held(chain, record, thread, found[0], now):
-                return self._none(record, why)
-            held = waiter.hold(chain.state, found[0])
+            if why := self._held(chain, record, thread, checkout, now):
+                # A result the Next act waits for has its hold said too (review 12).
+                here = found or self.work and self._here(chain, thread, checkout)
+                return self._none(record, why) if here else None
+            if self.work:
+                lines._mkdir(lines.box(chain.state, checkout))      # its lock is in the box
+            held = waiter.hold(chain.state, checkout)
         except Exception as exc:   # noqa: BLE001 - an offer that cannot be judged is not made
-            return self._none(record, f"it cannot be judged ({type(exc).__name__})")
+            return self._none(record, f"it cannot be judged ({type(exc).__name__})") if found else None
         if held is None:            # section 5: another sender is between its read and its record
-            return self._none(record, "another sender holds this checkout's wakes")
+            return self._none(record, "another sender holds this checkout's wakes") if found else None
         try:
             try:
                 found = messages(chain.state, chain.cwd, thread, chain.env, now)
+                stage, work = 1, None
+                if self.work:
+                    work, stage, found = self._work(chain, record, thread, checkout, found, now)
                 if found is None:
-                    return None
+                    if work is None or work.held in (None, self.left):
+                        return None
+                    self.left = work.held
+                    return f"ready work is left: {work.held}"
                 wake = self._named(chain, record) and offer(
-                    chain.state, chain.name, chain.gen, chain.cwd, self.issued)
+                    chain.state, chain.name, chain.gen, chain.cwd, self.issued, stage)
+                if stage > 1 and not work.stands():
+                    return None
             except ValueError as exc:       # a STOP, a handoff, a launch that is over
                 return self._none(record, str(exc))
             except Exception as exc:   # noqa: BLE001
@@ -455,8 +532,19 @@ class Offers:
             checkout, ids, here = found
             sent = {k: wake[k] for k in ("thread", "turn", "digest")}
             sent.update(ids=ids, at=now, checkout=checkout)
-            # The offer and its events are recorded first: one not recorded is not sent.
+            if stage > 1:
+                sent["stage"] = stage
+            # The offer and its events are recorded first: one not recorded is not sent. COUNT
+            # in the chain's folder holds the hour's wakes of every launch (n880).
+            try:
+                if work is not None:
+                    work.count.spend(stage, now)
+                else:
+                    codex_work.stamp(chain.home, self.issued, now)
+            except (OSError, ValueError, RecursionError):
+                return self._none(record, "it cannot be recorded")
             if not waiter.record(chain.state, checkout, thread, now, ids, here):
+                codex_work.unstamp(chain.home, now)
                 return self._none(record, "it cannot be recorded")
             try:
                 # A late copy may be accepted just now: its record is this offer's too. The last
@@ -466,23 +554,29 @@ class Offers:
                 self.before = self._found(chain.home, REFUSED)
                 store.write_private(chain.home / OFFER, json.dumps(sent))
             except OSError:
-                self._give_back(chain, sent)
+                self._give_back(chain, sent, sent_out=False)
+                codex_work.unstamp(chain.home, now)
                 return self._none(record, "it cannot be recorded")
         finally:
             os.close(held)
         self.sent, self.quiet, self.late = sent, 0.0, None
         self.tried = dict(tried, offers=tried["offers"] + 1)
+        if stage == 3:
+            self.asked = wake["turn"]           # one offer for each idle turn, however it ends
         outcome, queued = chain.fx.queue(thread, wake["text"])
         if outcome == codex_chain.NOT_QUEUED:
+            if stage == 3:
+                codex_work.ended(chain.home, False)      # no turn began: no wake for ready work
             said = "the wake was not queued, since codex could not be started; " + self._lost(chain, now)
             if not tried["offers"]:
                 self.late = None    # no copy of a wake for this idle turn is out
             return said
+        what = {2: "what the Next act waits for", 3: "ready work"}.get(stage, "1 waiting line")
         if outcome == codex_chain.UNKNOWN:
-            return "a wake is offered for 1 waiting line; codex did not say whether it was queued"
+            return f"a wake is offered for {what}; codex did not say whether it was queued"
         with suppress(OSError):
             store.write_private(chain.home / OFFER, json.dumps(dict(sent, queued=queued)))
-        return "a wake is offered for 1 waiting line"
+        return f"a wake is offered for {what}"
 
     def _none(self, record, why):
         """`why` no offer is made, where it was not said since the record's last turn ended."""
@@ -504,7 +598,7 @@ class Offers:
         and spends the marker after: named before this look, it is seen here; named after it, the
         spending is later still and takes that marker, with the lock or without it, so the wake
         is not offered, or is refused."""
-        from . import waiter
+        from . import codex_work, waiter
         last, asked = record.last, record.asked
         if not enabled(chain.env, chain.cwd):
             return "wake.codex is off or cannot be read"
@@ -529,9 +623,32 @@ class Offers:
             return "the terminal cannot be asked when a key was last pressed"
         if quiet < QUIET:
             return "a key was pressed in the last five minutes"
-        if waiter._spent(waiter._wakes(chain.state, checkout, thread)["at"], now):
+        if not bounded(launch := _launch(chain)):
+            return None
+        at = waiter._wakes(chain.state, checkout, thread)["at"]
+        try:
+            full = codex_work.spent(chain.home, at, now)
+        except ValueError as exc:
+            if launch.get("wake_work") is True:     # its limits are in that file: it stays closed
+                return f"{exc}, and it holds this launch's limits"
+            if not codex_work.aside(chain.home):
+                return f"{exc}, and it cannot be set aside"
+            self.note = (f"{exc}: it is set aside as {codex_work.UNREAD}, and the hour is counted "
+                         "from the thread's own record")
+            full = waiter._spent(at, now)
+        if full:
             return "this session had its four wakes of the last hour"
         return None
+
+    def _here(self, chain, thread, checkout) -> bool:
+        """Whether the Next act of a launch that opted in waits for a result or a reply that is
+        here and not woken for: why it is held is then said, once for each idle turn."""
+        from . import codex_work
+        with suppress(Exception):  # noqa: BLE001 - a look that fails says nothing more
+            launch = codex_chain._launch(chain.home, chain.gen, chain.cwd)
+            self.charters = self.charters or codex_work.Texts()
+            return codex_work.here(chain, launch, checkout, thread, self.charters)
+        return False
 
     def _named(self, chain, record) -> bool:
         """Whether the marker names the turn to be woken: the last that held a prompt, or the last
@@ -568,6 +685,28 @@ class Offers:
                 self.marked = asked["turn"]
         return not begun
 
+    def _work(self, chain, record, thread, checkout, found, now):
+        """(the look at the work, the stage, what `messages` gives) with the lines it `found` put
+        first. The box's names take in every ID the thread was woken for: a named one is in no
+        box, and must stay used when a later wake is recorded."""
+        from . import codex_work, lines, waiter
+        launch = codex_chain._launch(chain.home, chain.gen, chain.cwd)
+        _work(launch, True)
+        self.charters = self.charters or codex_work.Texts()
+        work = codex_work.Work(chain, launch, checkout, thread, self.issued, self.charters)
+        stage = 1
+        payload = {"cwd": checkout, "session_id": thread, "_agentik_host": "codex"}
+        if found is None and lines.taker(payload, chain.env) == checkout:
+            if event := work.event(now, record.ended_at, self.asked):
+                stage, ids = event
+                found = checkout, ids, set()
+        if work.count.why_not(stage, now):
+            found = None
+        if found is not None:
+            checkout, ids, here = found
+            found = checkout, ids, here | waiter._wakes(chain.state, checkout, thread)["ids"]
+        return work, stage, found
+
     def _found(self, home, name):
         with suppress(OSError, ValueError, RecursionError):
             return read_json(home / name)
@@ -577,13 +716,15 @@ class Offers:
         done = self._found(home, ACCEPTED)
         return bool(done) and (done.get("thread"), done.get("turn")) == (sent["thread"], sent["turn"])
 
-    def _give_back(self, chain, sent):
-        """Its line is eligible again; the wake itself still counts toward the hour's four."""
+    def _give_back(self, chain, sent, sent_out=True):
+        """Its line is eligible again; the wake itself still counts toward the hour's four, where
+        it was sent."""
         from . import waiter
         had = waiter._wakes(chain.state, sent["checkout"], sent["thread"])
+        at = had["at"] if sent_out else [v for v in had["at"] if v != sent["at"]]
         with suppress(OSError):
             store.write_private(waiter._wakes_file(chain.state, sent["checkout"], sent["thread"]),
-                                json.dumps({"session": sent["thread"], "at": sorted(had["at"]),
+                                json.dumps({"session": sent["thread"], "at": sorted(at),
                                             "ids": sorted(had["ids"] - set(sent["ids"]))}))
 
     def _woken(self, chain, record, now):
@@ -607,6 +748,10 @@ class Offers:
                     return "the woken turn ended in an error; its line is given back"
                 continue
             self.deaf, said = True, "the wake reached Codex with no acceptance: a hook failed. "
+            for out in (self.sent, self.late):
+                if out is not None and out["digest"] == turn["wake"] and out.get("stage") == 3:
+                    from . import codex_work
+                    codex_work.ended(chain.home, True)   # it began a turn: one for ready work
             if self.sent is not None and self.sent["digest"] == turn["wake"]:
                 self._give_back(chain, self.sent)
                 self.sent, self.late = None, self.sent
@@ -620,19 +765,32 @@ class Offers:
 
     def _undone(self, chain, sent) -> bool:
         """An accepted wake whose turn ended in an error did nothing with the line it was shown
-        (live run 3): the line waits again, where nobody opened or closed it since."""
-        from . import lines
+        (live run 3): the line waits again, where nobody opened or closed it since. A wake of stage
+        2 is judged by its own event (review 12, F1): a reply's pointer waits again by the same
+        rule, and a job's result, which nobody closes, always."""
+        from . import gate, lines
         back = False
         with suppress(OSError, ValueError, RecursionError):
             for lid in sent["ids"]:
-                back = lines.unshow(chain.state, sent["checkout"], lid) or back
+                job = sent.get("stage") == 2 and bool(gate.ID.match(lid))
+                back = job or lines.unshow(chain.state, sent["checkout"], lid) or back
         if back:
             self._give_back(chain, sent)
         return back
 
     def _waits(self, chain, sent, now) -> bool:
-        """Whether the line of the offer `sent` waits to be shown, asked as a wake asks."""
-        from . import waiter
+        """Whether the line of the offer `sent` waits to be shown, asked as a wake asks. For stage
+        2, whether its event still waits where the hook takes it from: the reply in the box, the
+        job's result in the thread's inbox (review 12, F1). A result that was shown before, or
+        none was sent to, leaves no trace of a cut hook."""
+        from . import gate, lines, waiter
+        if sent.get("stage") == 2:
+            with suppress(OSError, ValueError, RecursionError):
+                b = lines.box(chain.state, sent["checkout"])
+                return any(os.path.lexists(
+                    gate._inbox(chain.state, sent["thread"]) / f"{i}.json" if gate.ID.match(i)
+                    else b / f"{i}.json") for i in sent["ids"])
+            return False
         with suppress(OSError, ValueError, RecursionError):
             ready, _, _ = waiter.due(chain.state, sent["checkout"], sent["thread"], now, ())
             return not set(ready).isdisjoint(sent["ids"])
@@ -654,6 +812,8 @@ class Offers:
         sent, self.sent = self.sent, None
         self._give_back(chain, sent)
         self.late, self.tried["after"] = sent, now + LATER
+        if sent.get("stage") == 3:      # one for each idle turn, and no line (review 12, F4)
+            return "no more offers for this idle turn"
         return "its line is given back, with " + (
             "no more offers for this idle turn" if self._last() else
             "one more offer for this idle turn in ten minutes at the soonest")
@@ -664,8 +824,11 @@ class Offers:
         sent, refused = self.sent, self._found(chain.home, REFUSED)
         if refused and refused != self.before and refused.get("digest") == sent["digest"]:
             # The state moved first: its line stays eligible.
-            more = ("no more offers for this idle turn" if self._last()
+            more = ("no more offers for this idle turn" if self._last() or sent.get("stage") == 3
                     else "another may follow in a minute")
+            if sent.get("stage") == 3:
+                from . import codex_work
+                codex_work.ended(chain.home, False)      # a refused wake is none for ready work
             self._give_back(chain, sent)
             self.sent, self.late, self.tried["after"] = None, sent, now + AGAIN
             return f"the wake was refused ({str(refused.get('reason'))[:120]}); {more}"

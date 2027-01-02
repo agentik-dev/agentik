@@ -66,6 +66,17 @@ METER = ("On an inbox change, check prior replies and handle new requests prompt
          "those limits. Run `agentik session rules` at the start for how sessions work here, and "
          "`agentik session status --host codex` after each item, in a call of its own; do what its "
          "CHECKPOINT or EXIT line says.")
+# Fix brief 7, item 4: launch.json's random value of a chain started with --wake-work, of which
+# codex_work makes the first value of a charter's `chain` row. Never printed, logged or passed on.
+CHAIN_KEY, KEY_FORM = "chain_key", re.compile(r"[0-9a-f]{64}\Z")
+# Fix brief 5, item 2, and fix brief 7, item 3: the sentences a launch with --wake-work puts
+# first in the work text of each generation, so the session opens the charter that codex_work
+# reads and marks ready work as it reads it. In the length limit.
+READY_WORK = ('Run `agentik session charter open --continue "<goal>"` first, since only that '
+              "charter's Next act can wake this session. "
+              "Open the charter's Next act with `READY:`, after any `RESPAWN:`, only where the work "
+              "can go on with no answer, no result and no one to wait for; else with `WAITING`, as "
+              "`agentik session rules` has it. ")
 
 
 def marks(env) -> list:
@@ -465,9 +476,11 @@ class Chain:
     def __init__(self, name, args, start_prompt, state, effects, guards, *, cwd=None,
                  poll=2, grace=10, kill_grace=10, record_wait=RECORD_WAIT,
                  charter_dir=charter.DEFAULT_DIR, argv=None, flags=None, unattended=False,
-                 style=None, offer_style=False):
+                 style=None, offer_style=False, wake_work=False, by_hand=False):
         self.style, self.offer_style = style, offer_style
         self.unattended = unattended
+        self.wake_work = wake_work   # design/71 section 5, stages 2 and 3: every start opts in
+        self.by_hand = by_hand       # fix brief 5, item 5: a new foreground `run`, as cli tells it
         self.name, self.args, self.prompt = name, list(args), start_prompt
         self.key = LEDGER_PREFIX + name      # R8: the ledger's chain field, the host's own
         self.state, self.fx, self._guards = Path(state), effects, guards
@@ -570,6 +583,10 @@ class Chain:
         gen = 0 if previous is None else previous.get("gen")
         if type(gen) is not int or gen < 0:
             return self._cannot("invalid launch.json generation")
+        if self.wake_work:
+            # Fix brief 7, item 4: the chain's random value, carried on from its last launch.
+            key = previous.get(CHAIN_KEY) if previous else None
+            self.secret = key if type(key) is str and KEY_FORM.match(key) else secrets.token_hex(32)
         incoming = None
         if self.style:
             from . import style_args, styles
@@ -608,6 +625,10 @@ class Chain:
                 kid["AGENTIK_HANDOFF"] = str(incoming)
                 text = ("Read exactly the handoff at $AGENTIK_HANDOFF and its charter_path. "
                         "Run agentik session resume --inspect before the Next act. " + METER)
+            from . import codex_wake
+            woken = codex_wake.enabled(env, self.cwd)         # design/71 section 7: the opt-in
+            if woken and self.wake_work:
+                text = READY_WORK + text
             if self.style:
                 try:
                     styles.pinned(selected.name, selected.version, self.cwd, env)
@@ -638,9 +659,15 @@ class Chain:
             if self.unattended:
                 # R5: the first probe compares both stop files with the chain's first start.
                 launch_doc.update(unattended=True, launched=self.started)
-            from . import codex_wake
-            if codex_wake.enabled(env, self.cwd):         # design/71 section 7: the opt-in
+            if woken:
                 launch_doc.update(wake=True, launched=launch_doc.get("launched", self.started))
+                if self.wake_work:
+                    launch_doc.update({"wake_work": True, CHAIN_KEY: self.secret})
+                    if self.by_hand and not incoming and not self.unattended:
+                        launch_doc["by_hand"] = True
+            elif self.wake_work:
+                self.fx.say(f"{self.name}: --wake-work needs wake.codex: on (and lines.wake); this "
+                            "start is not woken")
             self._issued = None
             if launch_doc.get("wake") is True:
                 from . import codex_wake
@@ -775,7 +802,7 @@ class Chain:
         self._charter = None
         self._said = set()
         from . import codex_wake
-        offers = codex_wake.Offers(self._issued) if self._issued else None
+        offers = codex_wake.Offers(self._issued, self.wake_work) if self._issued else None
         while True:
             rc = self.fx.wait(proc, self.poll)
             if rc is not None or self._stopping():
