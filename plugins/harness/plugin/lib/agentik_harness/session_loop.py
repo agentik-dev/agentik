@@ -1012,7 +1012,9 @@ def _names_no_work(args, host):
         if arg == "--":
             return next(words, None) is None
         # A short option can carry its value, as in -rID.
-        if not arg.startswith("-") or name in told or arg[:2] in told:
+        # Auggie's own `--session LOG` opens a conversation, in one word or in two.
+        if (not arg.startswith("-") or name in told or arg[:2] in told
+                or (host == "auggie" and arg.startswith("--session="))):
             return False
         if name in HOST_VALUED[host] and not inline:
             next(words, None)

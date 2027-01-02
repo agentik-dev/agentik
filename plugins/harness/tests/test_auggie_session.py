@@ -195,6 +195,8 @@ class AuggieSessionTest(HarnessBase):
             ([], ["--", "mine"], ["--", "mine"]),
             ([], ["--resume", "one"], ["--resume", "one"]),
             ([], ["-c"], ["-c"]),
+            ([], ["--session=/log"], ["--session=/log"]),
+            ([], ["--session", "/log"], ["--session", "/log"]),
         ]
         for options, own, want in cases:
             with self.subTest(options=options, own=own):

@@ -2877,7 +2877,8 @@ def _harness_places(host, words) -> bool:
         name, inline, _ = word.partition("=")
         if word == "--":
             return next(words, None) is None
-        if not word.startswith("-") or name in _HARNESS_TOLD or word[:2] in _HARNESS_TOLD:
+        if (not word.startswith("-") or name in _HARNESS_TOLD or word[:2] in _HARNESS_TOLD
+                or (host == "auggie" and word.startswith("--session="))):
             return False
         if name in _HOST_VALUED[host] and not inline:
             next(words, None)
