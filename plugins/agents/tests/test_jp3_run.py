@@ -216,8 +216,9 @@ class Run(jp2.Made):
 
 # ------------------------------------------------------------------ K1: today's runs, in full
 MASKS = ((r'"(pid|pid_started|started|ended|at|beat|changed|day|month|seconds|check_sec)": '
-          r'("[^"]*"|[0-9.]+)', r'"\1": "<\1>"'), (r"\bpid [0-9]+", "pid <pid>"),
-         (r"\bat [0-9a-f]{7}\b", "at <sha>"))
+          r'("[^"]*"|[0-9.]+)', r'"\1": "<\1>"'),
+         (r'"((?:common|registration|top)_id)": \[[0-9]+, [0-9]+\]', r'"\1": "<\1>"'),
+         (r"\bpid [0-9]+", "pid <pid>"), (r"\bat [0-9a-f]{7}\b", "at <sha>"))
 
 
 class K1Today(Run):
@@ -225,7 +226,9 @@ class K1Today(Run):
     with a check and a mend turn, neither naming a provider. Every value is written out, none is
     read from the code; a time, a pid, a commit and the temp folder are masked. A shard's thread
     ends beside the lane's own: so its last line on stderr is left out, and each event is read in
-    its own shard's order, without its number."""
+    its own shard's order, without its number. One file came later, with row 239: the identity of
+    the writing job's worktree, `fanouts/k1-write/worktree-01.json`. Its folders' device and inode
+    numbers are masked too, and the three git files it holds in hex are read as text."""
 
     def jobs(self):
         return {
@@ -261,6 +264,9 @@ class K1Today(Run):
         for events in [v for k, v in files.items() if k.endswith("/events.jsonl")]:
             self.assertEqual([e.pop("n") for e in events], list(range(1, len(events) + 1)))
             events.sort(key=lambda e: "run" in e)
+        for ident in [v["ident"] for k, v in files.items() if "/worktree-" in k]:
+            for name in (".git", "commondir", "gitdir"):    # the temp folder is in two of them
+                ident[name] = bytes.fromhex(ident[name]).decode()
         # each prompt is the stub's script, the temp folder in it: its first words are enough
         text = re.sub(r'\{\\"name\\": \\"[a-z0-9-]+\.(part-\d)\\".*?\]\]\}', r"<\1's script>",
                       json.dumps(dict(got, files=files)))
@@ -835,6 +841,16 @@ TODAY = \
                                                'session': 'made-up-session',
                                                'tag': None,
                                                'writing': True},
+               'fanouts/k1-write/worktree-01.json': {'ident': {'.git': 'gitdir: <tmp>/repo/.git/worktrees/k1-write\n',
+                                                               'common': '<tmp>/repo/.git',
+                                                               'common_id': '<common_id>',
+                                                               'commondir': '../..\n',
+                                                               'gitdir': '<tmp>/repo/.claude/worktrees/k1-write/.git\n',
+                                                               'registration': '<tmp>/repo/.git/worktrees/k1-write',
+                                                               'registration_id': '<registration_id>',
+                                                               'top': '<tmp>/repo/.claude/worktrees/k1-write',
+                                                               'top_id': '<top_id>'},
+                                                     'repo': '<tmp>/repo'},
                'live/made-up-session/k1-json.json': {'beat': '<beat>',
                                                      'budget_usd': 20.0,
                                                      'cwd': '<tmp>/docs',
