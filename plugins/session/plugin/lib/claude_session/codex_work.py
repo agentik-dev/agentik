@@ -266,12 +266,18 @@ def arrived(state, checkout, name) -> bool:
     if gate.ID.match(name):
         found = gate._load(gate.result_path(state, name))
         return isinstance(found, dict) and found.get("id") == name and "exit" in found
-    for p in lines._oldest(lines.box(state, checkout)):
+    return reply(state, checkout, name) is not None
+
+
+def reply(state, checkout, name) -> str | None:
+    """The ID of the reply still in `checkout`'s inbox that closes the line `name` it sent, as one
+    of ANSWERS, or None. One a woken turn was shown in vain waits again (`lines.unshow`)."""
+    for p in lines._waiting(lines.box(state, checkout)):
         ptr = lines._load(p)
         if (isinstance(ptr, dict) and ptr.get("closes") == name
                 and waiter._takable([(p, ptr)], checkout) and _answered(state, checkout, ptr)):
-            return True
-    return False
+            return p.stem
+    return None
 
 
 def _answered(state, checkout, reply) -> bool:
@@ -478,9 +484,13 @@ class Work:
         # The hour of an attended chain holds every offer before this look (`Offers._held`, by
         # `codex_wake.bounded`); an unattended one's is `Count.why_not`'s alone.
         name = named(self.line)
-        if (name and name not in waiter.used(self.state, self.checkout, self.thread)
-                and arrived(self.state, self.checkout, name)):
-            return 2, [name]
+        if name and name not in waiter.used(self.state, self.checkout, self.thread):
+            # A reply's own ID goes with it: the wake given back puts that pointer back too.
+            if gate.ID.match(name):
+                if arrived(self.state, self.checkout, name):
+                    return 2, [name]
+            elif back := reply(self.state, self.checkout, name):
+                return 2, [name, back]
         if (ready(self.line) and idle is not None and idle["turn"] != asked
                 and ended_at is not None and now - ended_at >= IDLE_FOR):
             self.held = self.count.why_not(3, now)

@@ -728,19 +728,32 @@ class Offers:
 
     def _undone(self, chain, sent) -> bool:
         """An accepted wake whose turn ended in an error did nothing with the line it was shown
-        (live run 3): the line waits again, where nobody opened or closed it since."""
-        from . import lines
+        (live run 3): the line waits again, where nobody opened or closed it since. A wake of stage
+        2 is judged by its own event (review 12, F1): a reply's pointer waits again by the same
+        rule, and a job's result, which nobody closes, always."""
+        from . import gate, lines
         back = False
         with suppress(OSError, ValueError, RecursionError):
             for lid in sent["ids"]:
-                back = lines.unshow(chain.state, sent["checkout"], lid) or back
+                job = sent.get("stage") == 2 and bool(gate.ID.match(lid))
+                back = job or lines.unshow(chain.state, sent["checkout"], lid) or back
         if back:
             self._give_back(chain, sent)
         return back
 
     def _waits(self, chain, sent, now) -> bool:
-        """Whether the line of the offer `sent` waits to be shown, asked as a wake asks."""
-        from . import waiter
+        """Whether the line of the offer `sent` waits to be shown, asked as a wake asks. For stage
+        2, whether its event still waits where the hook takes it from: the reply in the box, the
+        job's result in the thread's inbox (review 12, F1). A result that was shown before, or
+        none was sent to, leaves no trace of a cut hook."""
+        from . import gate, lines, waiter
+        if sent.get("stage") == 2:
+            with suppress(OSError, ValueError, RecursionError):
+                b = lines.box(chain.state, sent["checkout"])
+                return any(os.path.lexists(
+                    gate._inbox(chain.state, sent["thread"]) / f"{i}.json" if gate.ID.match(i)
+                    else b / f"{i}.json") for i in sent["ids"])
+            return False
         with suppress(OSError, ValueError, RecursionError):
             ready, _, _ = waiter.due(chain.state, sent["checkout"], sent["thread"], now, ())
             return not set(ready).isdisjoint(sent["ids"])

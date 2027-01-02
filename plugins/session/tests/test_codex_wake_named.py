@@ -109,7 +109,7 @@ def test_the_named_reply_wakes_once(sup, two, how):
     text = sup.fx.queued[0][1]
     assert lid not in text and "fix the gate" not in text and codex_wake.WAKE.match(text)
     assert "line inbox" in text and "gate show" in text and "STOP" in text
-    assert sup.sent()["ids"] == [lid] and used(a) == {lid}
+    assert sup.sent()["ids"] == [lid, back] and used(a) == {lid, back}
     assert (lines.box(state(), str(a.resolve())) / f"{back}.json").exists()      # still there
     sup.accept()
     sup.idle("turn-2")
