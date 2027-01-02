@@ -9,6 +9,8 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
+from . import gitguard
+
 _LIMIT = 65536
 _NAME = re.compile(r"(\d{4}-\d{2}-\d{2})-(\d+)(-[A-Za-z0-9._-]+)?\.md")
 _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
@@ -135,12 +137,15 @@ def check(versions, *, history="", destination=()):
 def _git(folder, *args, allow=()):
     # Follow stored parents. Legacy grafts can still hide an intervening
     # charter change when replacement objects are disabled.
+    # D1 of row s1-git-embedded-bare-repository: gitguard's one start, so git refuses a folder
+    # of a repository's shape planted in a session's folder (way W1) and runs no program its
+    # config names. No `GIT_*` of the caller's reaches git; GIT_NO_LAZY_FETCH is gitguard's.
+    argv = gitguard.git_argv(None, ["--literal-pathspecs", *args])
+    env = gitguard.git_env({k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull, LC_ALL="C")
     try:
-        p = subprocess.run(["git", "--literal-pathspecs", *args], cwd=folder, timeout=5,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           env={**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
-                                "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
-                                "GIT_GRAFT_FILE": os.devnull, "LC_ALL": "C"})
+        p = subprocess.run(argv, cwd=folder, timeout=5, env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except (OSError, subprocess.SubprocessError):
         raise ValueError(_EVIDENCE) from None
     if p.returncode in allow:

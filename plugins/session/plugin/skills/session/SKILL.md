@@ -118,7 +118,7 @@ Two lines arrive as hook context; act on them, do not argue with them:
   the context is past `burst.line` (50% by default) and no background call of the
   last 90 minutes, a `gate wait` aside, is still out, where it opens `CHECKPOINT
   at a burst's end (ALL IN past burst.line 50% context): ...`, a planned line and
-  no fault. In Codex the line gives every step: follow it, since the steps here
+  no fault. In Codex each line gives every step: follow it, since the steps here
   are Claude Code's. In Claude Code bring the charter current, commit, and run
   `agentik-session checkpoint`. Tell the owner you are winding down at the meter's
   line, with the percent. The session must be handed off at any moment
@@ -142,7 +142,8 @@ Two lines arrive as hook context; act on them, do not argue with them:
 ```
 
 - **`EXIT: ...`** at or past 100%: land the act in flight at a checkpoint, then
-  exit; respawn, never compact. A RESPAWN close (the charter's Next act opens on
+  exit; respawn, never compact. In Codex this line too gives every step: follow
+  it, since the command below is Claude Code's. A RESPAWN close (the charter's Next act opens on
   `RESPAWN`) is marked as the session's last act: once the charter is current and
   committed, the loop is deleted, and every helper and background job has finished,
   run `agentik-session checkpoint --respawn --charter <file>` with optional
@@ -187,8 +188,15 @@ handoff.
   the Agent tool: name the model, or use an agent type whose definition names its own.
   Do not call Workflow again.
 - A Fable helper (`Agent` or `Task` with a Fable `model`) starts only under a Fable
-  session, as both `model.json` and the meter read it; else name `model: 'opus'`, or
-  use an agent type that names its own model.
+  session, as both `model.json` and the meter read it; else name `model: 'opus'`, or use
+  an agent type that names its own model. Under `helpers.fable: review` (the user file's
+  defaults or the profile set it, never a repo's file) a main thread below Fable may
+  start one as a reviewer: its type's own one-line `tools:` holds only Read, Grep, Glob,
+  LS, NotebookRead, Bash, BashOutput, KillShell, Write, TaskStop, TodoWrite, WebFetch or
+  WebSearch, and it states neither `memory:` nor `mcpServers:`. At most
+  `helpers.fable_max` (2) in the session's life, or in a chain for the whole chain each
+  day, each said as `Fable review n of m`; one refused later still counts, unless the
+  role check refused it.
   "Not known" (no record yet, or a switch not yet seen) clears after one tool call.
 - Both, with the rule that a helper runs at or below its session's family, are the
   house rules: the user file's `defaults.house_rules: off` turns them off, except under a
@@ -253,6 +261,16 @@ The shape, and nothing else:
    `- none` before While waiting; else one ``- hand: <what>; `<command>` ``
    line for each step on the owner's hand, ending in its command's code span.
    `check` and `close` warn on another shape, never refuse.
+8. `## Limits` is optional. Write `- none` or one line per limit.
+   `- <restriction>; covers <scope>; by <author>, <date>[, <source>]; until <event>`
+   Keep the line word for word until its event. Only the owner can set
+   a standing limit. Use `standing` for an owner limit without a sourced
+   event. When it ends, record in Handover
+   `- limit ended: <restriction>; <evidence>`, which ends a limit only
+   where no other limit shares its restriction; else name the one that ended:
+   `- limit ended: <restriction>; covers <scope>; <evidence>`.
+   A fenced example is no limit and no ending. Other work continues.
+   Ending a limit grants no permission.
 
 A wait is legal when no S1 to S3 row is ready and nothing is owed: with a
 ready row of S1 to S3 or an owed item there, the Next act is that item, and,
@@ -382,6 +400,7 @@ it for the owner; the line still waits, and `--stranded` finds it.
 
 For `agentik session run`, choose a harness with `--harness` (alias `--host`).
 Use `claude` (default), `codex`, `agy` or `auggie`. Pass native arguments after `--`.
+Each sends `run.prompt` where you give no prompt and the repo has a charter folder.
 
 ```bash
 akt [ARGS...]                   # `agentik session run -- ARGS`, the repo's chain: bare, it sends run.model and run.prompt (the newest charter's Next act); `akt --dry-run` prints the first start's command

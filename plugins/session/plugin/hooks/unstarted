@@ -1,0 +1,67 @@
+#!/bin/sh
+# The answer of a hook whose tool cannot start: unstarted <event> <why>, the hook's payload on
+# stdin (row s2-spawn-payload-fail-closed R4). Two callers: hooks/run, with no launcher it can run,
+# and bin/agentik-session, commons' one launcher, which hands over to this file in a plugin that
+# has it, where its conf or its runner is the fault. SessionStart says the guards are not running;
+# PreToolUse denies the calls they guard, by the JSON answer at exit 0, and a call whose tool it
+# cannot read; every other tool, Read among them, and every other event pass in silence. With no
+# Python that starts, the denial could not be lifted from this machine's terminal, since the doctor
+# is Python too: the hook exits 0, by the ruling of 2026-12-23. No command is looked up on PATH but
+# python3, as the launcher looks it up: a hook may have none.
+why=$2
+case $why in ''|*[\\\"[:cntrl:]]*) why="its plugin is damaged" ;; esac   # a JSON string, no fork
+next='In a terminal, run `agentik session doctor`, which names the fault.'
+case $1 in
+  SessionStart) printf '{"systemMessage": "agentik-session: the guards are not running: %s. %s"}\n' "$why" "$next"; exit 0 ;;
+  PreToolUse|pre-tool-use) ;;
+  *) exit 0 ;;
+esac
+# line: read one line of the payload's JSON, its strings cut apart at each `"`, into `tool`, the
+# string that the key `tool_name` of the outermost object holds. Stops there (`end`), so a payload
+# that names its tool before its input, as Claude Code's does, costs no more than the split. An
+# escape in the name, a name that is no string, a key whose colon is on the next line and nesting
+# past 200 leave it unread.
+LC_ALL=C; export LC_ALL; set -f
+tool= end= depth=0 named= ends='[][{}]'      # in a variable: a brace would close ${}
+line() {
+  str= word= escaped= last= first=1; IFS='"'
+  for part in $text; do
+    if [ -n "$first" ]; then first=
+    elif [ -z "$str" ]; then str=1 word=$part escaped= last=$part; continue
+    else
+      while :; do case $last in *\\\\) last=${last%??} ;; *) break ;; esac; done
+      case $last in *\\) escaped=1 last=$part; continue ;; esac     # a `\"`: the string goes on
+      str=
+      if [ -n "$named" ]; then
+        [ -n "$escaped" ] || case $word in *\\*) ;; *) tool=$word ;; esac
+        end=1; return
+      fi
+      if [ "$depth" = 1 ] && [ "$word$escaped" = tool_name ]; then   # a key, by its colon
+        case ${part#"${part%%[![:space:]]*}"} in :*) named=1 ;; esac
+      fi
+    fi
+    if [ -n "$named" ]; then        # past the key: a colon, then the quote that opens its string
+      case $part in *[!:[:space:]]*) end=1; return ;; esac
+      continue
+    fi
+    while :; do
+      case $part in *$ends*) ;; *) break ;; esac
+      part=${part#"${part%%$ends*}"}
+      case $part in [[{]*) depth=$((depth + 1)) ;; *) depth=$((depth - 1)) ;; esac
+      part=${part#?}
+      [ "$depth" -le 200 ] || { end=1; return; }
+    done
+  done
+}
+while IFS= read -r text || [ -n "$text" ]; do   # a space, so the split shows a last quote
+  text="$text "; line; [ -z "$end" ] || break
+done
+case $tool in
+  Bash|Edit|Write|MultiEdit|Agent|Task|Workflow) said="$tool denied" ;;
+  '') said="a call whose tool cannot be read denied" ;;
+  *) exit 0 ;;
+esac
+py=${AGENTIK_PYTHON:-/usr/bin/python3}; [ -f "$py" ] && [ -x "$py" ] || py=$(command -v python3) || exit 0
+[ "$("$py" -I -c 'print("python")' 2>/dev/null </dev/null)" = python ] || exit 0
+printf '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "agentik-session: %s: the guards are not running (%s), and the call fails closed. %s"}}\n' "$said" "$why" "$next"
+exit 0

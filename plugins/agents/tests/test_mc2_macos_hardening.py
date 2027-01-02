@@ -82,13 +82,26 @@ class ProfileTest(unittest.TestCase):
             patched = mock.patch.object(wall, name, getattr(pin, name))
             patched.start()
             self.addCleanup(patched.stop)
+        # row s2-sandbox-parent-rename added one line since the pin, the move rule of the
+        # worktree that holds a `.git`: with it taken out every other line is the pin's
+        moves = ["(deny file-write-unlink %s)" % " ".join(
+            '(literal "%s")' % p for p in (self.w, "/System/Volumes/Data" + self.w))]
+
+        def less(cmd):
+            lines = cmd[cmd.index("-p") + 1].splitlines() if "-p" in cmd else None
+            if lines is None:
+                return cmd
+            self.assertEqual([x for x in lines if x.startswith("(deny file-write-unlink ")],
+                             moves)
+            kept = "\n".join(x for x in lines if x not in moves)
+            return cmd[:cmd.index("-p") + 1] + [kept] + cmd[cmd.index("-p") + 2:]
         for net in wall.NETS:
-            self.assertEqual(wall._sandbox_exec_wrap(self.argv, **self.kw(net)),
+            self.assertEqual(less(wall._sandbox_exec_wrap(self.argv, **self.kw(net))),
                              pin._sandbox_exec_wrap(self.argv, **self.kw(net)), net)
             self.assertEqual(wall._bwrap_wrap(self.argv, **self.kw(net)),
                              pin._bwrap_wrap(self.argv, **self.kw(net)), net)
             if BACKEND:
-                self.assertEqual(wall.wrap(self.argv, **self.kw(net)),
+                self.assertEqual(less(wall.wrap(self.argv, **self.kw(net))),
                                  pin.wrap(self.argv, **self.kw(net)), net)
 
     def test_contain_adds_its_six_rules_after_the_secret_roots(self):

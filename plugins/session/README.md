@@ -104,20 +104,20 @@ CLAUDE_SESSION_PROFILE=orchestrator-opus claude --model 'opus[1m]'
 
 A repo that always orchestrates names it in `.claude/agentik/config.local.yaml`: `session: {profile: orchestrator-opus}`.
 
-House rules: by default, the plugin denies `Workflow` and denies a helper that runs above its session's model family. `house_rules: off` under the user file's `defaults:` turns both off, except under a profile that states `house_rules: keep`, as the suite's six profiles do. `agentik session rules` shows which rule holds.
+House rules: by default, the plugin denies `Workflow` and denies a helper that runs above its session's model family. `house_rules: off` under the user file's `defaults:` turns both off, except under a profile that states `house_rules: keep`, as the suite's six profiles do. `agentik session rules` shows which rule holds. With `helpers.fable: review` set in the user file's `defaults:` or in a profile (a repository's file cannot set it), a session below Fable may start Fable reviewers: agent types with no Edit, no helpers of their own, and no `memory:` or `mcpServers:` key. It may start at most `helpers.fable_max` (2) in a session, or in a day for a whole chain.
 
 ## Budget
 
 - After each tool call, PostToolUse reads the transcript's new lines, writes `meter.json` (each ceiling's used share), re-picks the window (the engine's choice first), and records `window_source` and `limits_source`.
 - Zones are set by the larger share: clear from 0%, notice at 80%, wind-down at 90%, reserve at 92%, exhausted at 100%.
-- `CHECKPOINT: ...` fires at the profile's `checkpoint_at` (80%), then every tenth tool call: bring the charter current, commit, and run `agentik session checkpoint`. Under `agentik session run`, `ALL IN` past `burst.line` (50%) brings it too, with no background call of its own going out.
+- `CHECKPOINT: ...` fires at the profile's `checkpoint_at` (80%), then every tenth tool call: bring the charter current, commit, and run `agentik session checkpoint`. Under `agentik session run`, `ALL IN` past `burst.line` (50%; a layer may spell it `burst.threshold` instead, one spelling per layer, and the resolved key stays `burst.line`) brings it too, with no background call of its own going out.
 - `EXIT: ...` fires at 100%: land the act in flight, then exit.
 - A RESPAWN close is the sitting's last act, run by Bash: `agentik-session checkpoint --respawn --charter <file>` reads only its `## Next act` section, which must open on `RESPAWN` (otherwise it exits 2 and writes nothing). It checkpoints, writes `sessions/<session_id>/respawn.json`, then ends the turn. Claude Code optionally hands off a checked file with `--state <s>`. See `agentik session checkpoint --help` for an example. Codex omits this flag. PostToolUse confirms the mark only for the main thread's own Bash.
 - `respawn` (`cap: 40`, `floor: 600`, `settle: 60`) holds a chain's guards and layers, like any other session key.
 - Codex and agy [session styles](RUNBOOK.md#session-styles) use `--style`.
 - `run --harness` (alias `--host`) takes `claude` (default), `codex`, `agy` or `auggie`. Native args follow `--`.
 - Claude Code gets a new `--session-id` after confirmed RESPAWN, idle `settle` and 10 s. Cap, floor and `respawn/[<chain>/]STOP` guard restarts. `--profile NAME` sets `run.model` and `run.prompt` defaults. `draft.json` delays exit for recovery.
-- `agentik session run --harness agy` and `agentik session run --harness auggie` use Harness and hooks for idle handoff. `--cap` limits daily switches. `--settle` sets quiet seconds.
+- `agentik session run --harness agy` and `agentik session run --harness auggie` start on `run.prompt`, unless you give a prompt or resume a conversation, and use Harness and hooks for idle handoff. `--cap` limits daily switches. `--settle` sets quiet seconds.
 - The spawn gate (a PreToolUse hook) acts by posture: `off` stays silent; `signal` (the default) speaks but never blocks; `ask` asks first from wind-down onward; `deny` also refuses a spawn in the reserve zone.
 - `agentik session status` prints the one-line meter. `report` reads the SessionEnd ledger, `<state>/ledger.jsonl`, with a row per ended session (if resumed, its last row). `--chains` prints a chain's restart and stop lines. `report --hooks` prints only this plugin's hooks, per event: count, p50, p95, and nonzero exits (`hooks.jsonl`), then `claude_md_bytes`.
 
@@ -198,7 +198,7 @@ See `CODEX.md` for `run --harness codex`, the meter, the start prompt, messages 
 
 ## Status
 
-Status: version `v2.0.0-alpha.426`, rendered `2026-12-26`, `14983` tests in the suite.
+Status: version `v2.0.0-alpha.433`, rendered `2026-12-26`, `15890` tests in the suite.
 
 ## Credit
 

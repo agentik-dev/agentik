@@ -29,6 +29,7 @@ ENTRIES = {
         "bin/agentik": ["--version"],
         "bin/agentik-session": ["--version"],
         "hooks/run": None,                       # each hooks.json command, below
+        "hooks/unstarted": ["SessionStart", "no launcher"],     # what hooks/run hands a fault to
         "lib/agentik-session": ["--version"],
         "lib/claude_session/prune.py": ["--help"],
         "scripts/record": ["--help"],

@@ -3,7 +3,8 @@
 `<state>/fanouts/<id>/`, 0700: `start.json`, written by the verb at the reservation; `fanout.json`,
 the object `--json` prints plus `tag` and `ended`, written when the run returns; and a detached
 run's `log.txt`; and `child.json`, the pid and start time of the process that will write
-`start.json`, written by the detached parent and by that process itself. Each file
+`start.json`, written by the detached parent and by that process itself; and a writing run's
+`worktree-<nn>.json`, the identity of each worktree the lane made (`tree_at`). Each file
 is 0600 and written by one rename. Every run, foreground or detached, takes its folder by one
 exclusive mkdir under the folder's lock, so no run starts in a folder that holds another's record. `wait`, `status` and `stop` match an
 ID against the job's id pattern before they join it to a path. The sweep prunes old folders and
@@ -279,6 +280,38 @@ def write(roots, fid, name, obj):
     return target
 
 
+def tree_at(roots, run):
+    """Where the identity of the worktree of `run` (`<id>-<nn>`) is kept past the run: a file of
+    its own in the job's folder, which neither a helper's turn nor its check can write. A turn does
+    write its own folder under `runs`, and the `run.json` there."""
+    fid, _dash, number = run.rpartition("-")
+    return os.path.join(folder(roots, fid), "worktree-%s.json" % number)
+
+
+def keep_tree(roots, run, w):
+    """The identity `write.make` recorded in `w`, written to `tree_at` before any worker's code
+    starts. Where there is no folder or it cannot be written the job runs, and a later reader finds
+    no record and does not read the worktree."""
+    from apilane import write as _write
+    got, path = _write.kept(w), tree_at(roots, run)
+    if got is None or not os.path.isdir(os.path.dirname(path)):
+        return
+    try:
+        write(roots, run.rpartition("-")[0], os.path.basename(path), got)
+    except RunError:
+        pass
+
+
+def known(roots, run, rec):
+    """`rec`, the record of `run`, with the identity the lane kept of its worktree and no other,
+    for `write.same` (`write.known`)."""
+    from apilane import write as _write
+    try:
+        return _write.known(rec, read_own(tree_at(roots, run)))
+    except RunError:        # the run's name holds no job's id
+        return _write.bare(rec)
+
+
 def _read(path):
     try:
         with open(path, encoding="utf-8") as fh:
@@ -475,8 +508,9 @@ def row(roots, run, alive, *, detailed=False):
         out.update(phase="trial", check=live.get("check"), check_sec=live.get("check_sec"))
     if st == "lost":
         from apilane import write as _write
-        found = [f for f in (_write.lost(rec, home=roots.home)
-                             for rec in _write_recs(roots, run["id"])) if f]
+        found = [f for f in (_write.lost(known(roots, name, rec), home=roots.home)
+                             for name, rec in _run_named(roots, run["id"])
+                             if rec.get("worktree")) if f]
         if found:   # al20 R6: the one record as it was, a list for several writers
             out["write"] = found[0] if len(found) == 1 else found
     if detailed:
@@ -498,6 +532,11 @@ def _write_recs(roots, fid):
 
 def _run_recs(roots, fid):
     """Each shard's run.json of a fan-out, in shard order."""
+    return [rec for _name, rec in _run_named(roots, fid)]
+
+
+def _run_named(roots, fid):
+    """(the run folder's own name, its run.json) of each shard of a fan-out, in shard order."""
     out = []
     try:
         names = sorted(n for n in os.listdir(os.path.join(roots.state, "runs"))
@@ -507,7 +546,7 @@ def _run_recs(roots, fid):
     for name in names:
         rec = _read(os.path.join(roots.state, "runs", name, "run.json"))
         if isinstance(rec, dict):
-            out.append(rec)
+            out.append((name, rec))
     return out
 
 
@@ -516,7 +555,8 @@ def left(roots, home=None, alive=None):
     records while the state folder holds them: a `commit` that is not `ok`, or none at all. A
     run whose fan-out reads `running` or `starting`, by `row`'s liveness, is skipped: only an
     ended or a lost run has left its worktree. A record whose fan-out folder is gone is read as
-    ended."""
+    ended. A worktree that is no longer the one the lane made, or that an older lane kept no
+    identity of, is named with `unread` and never read as clean (`write.lost`)."""
     from apilane import write as _write
     alive = _alive(alive)
     out = []
@@ -532,8 +572,8 @@ def left(roots, home=None, alive=None):
         run = read(roots, fid) if _job.ID_RE.match(fid) else None
         if run is not None and state(run, alive) in ("running", "starting"):
             continue
-        found = _write.lost(rec, home=home)
-        if found and found["paths"]:
+        found = _write.lost(known(roots, name, rec), home=home)
+        if found and (found["paths"] or found.get("unread")):
             out.append(dict(found, run=name))
     return out
 
@@ -562,13 +602,16 @@ def inspect(path):
 
 
 def _write_shards(roots, run):
-    """[(label, type, write record)] of a run's writing shards: its end's, else its shard's
+    """[(label, type, write record, the shard's run name)] of a run's writing shards: its end's,
+    each named by its place in the job (`<id>-<nn>`, as the lane names it), else its shard's
     run.json while the run has none."""
-    out = [(s.get("label"), s.get("type"), dict(s["write"], state=s.get("state")))
-           for s in (run["end"] or {}).get("shards") or []
+    out = [(s.get("label"), s.get("type"), dict(s["write"], state=s.get("state")),
+            "%s-%02d" % (run["id"], n))
+           for n, s in enumerate((run["end"] or {}).get("shards") or [], 1)
            if isinstance(s, dict) and isinstance(s.get("write"), dict)]
     if not out and not run["end"]:
-        out = [(rec.get("label"), rec.get("type"), rec) for rec in _write_recs(roots, run["id"])]
+        out = [(rec.get("label"), rec.get("type"), rec, name)
+               for name, rec in _run_named(roots, run["id"]) if rec.get("worktree")]
     return out
 
 
@@ -593,12 +636,12 @@ def diff(roots, word, *, session, alive=None):
     shards = _write_shards(roots, run)
     if not shards:
         raise RunError("diff.read", id=run["id"])
-    if not any(w.get("commit") == "ok" for _label, _kind, w in shards):
-        label, _kind, w = next(s for s in shards if s[2].get("commit") != "ok")
+    if not any(w.get("commit") == "ok" for _label, _kind, w, _name in shards):
+        label, _kind, w, _name = next(s for s in shards if s[2].get("commit") != "ok")
         raise RunError("diff.commit", id=run["id"], label=label or "-",
                        commit=w.get("commit") or "none")
     out = []
-    for label, kind, w in shards:
+    for label, kind, w, name in shards:
         tree, base, head = w.get("worktree"), w.get("from_sha"), w.get("head")
         state = w.get("state") if isinstance(w.get("state"), str) else "unknown"
         if w.get("commit") != "ok":
@@ -608,6 +651,13 @@ def diff(roots, word, *, session, alive=None):
                         "commit": w.get("commit") or "none", "ready": False, "gate": None})
             continue
         where = tree if isinstance(tree, str) and os.path.isdir(tree) else w.get("repo")
+        unread = _unread(roots, name, w) if where == tree else None
+        if unread:      # review 7: a worker's code may have had it, so no git starts there
+            out.append({"label": label, "type": kind, "worktree": tree, "branch": w.get("branch"),
+                        "base": base, "head": head, "files": [], "stat": [],
+                        "inspect_before_check": [], "state": state, "commit": w.get("commit"),
+                        "ready": False, "gate": None, "unread": unread})
+            continue
         span = "%s..%s" % (base, head)
         if not isinstance(where, str) or not isinstance(base, str) or not isinstance(head, str):
             raise RunError("diff.git", base=base, head=head, path=tree, why="the record names none")
@@ -631,6 +681,18 @@ def diff(roots, word, *, session, alive=None):
                     "gate": "agentik session gate run %s --check" % shlex.quote(tree)
                     if ready else None})
     return run["id"], out
+
+
+def _unread(roots, name, w):
+    """Why the worktree of run `name`, its record `w`, is not read, in `write.lost`'s words;
+    None where it is still the one the lane made."""
+    from apilane import write as _write
+    rec = known(roots, name, w)
+    why = _write.same(rec)
+    if not why:
+        return None
+    ours = rec.get(_write.IDENT) is None or _write._ours(rec[_write.IDENT])
+    return "%s. %s" % (why, _write.hands_off(rec, ours))
 
 
 def _settles(roots):

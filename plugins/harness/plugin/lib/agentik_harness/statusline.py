@@ -1016,11 +1016,12 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
     model_obj = model if isinstance(model, dict) else {}
     model_id = auggie_meter.model_id(payload) or prev.get("model_id")
     model_id = model_id.strip() if isinstance(model_id, str) else ""
-    ceiling = auggie_meter.ceiling_for(model_id, ctx_cfg)
+    log = auggie_meter.read_log(workspace, native if native == sid else None, env)
+    ceiling = auggie_meter.ceiling_for(model_id, ctx_cfg, log.window)
     tokens = auggie_meter.payload_tokens(payload)
     reason = None
     if tokens is None:
-        tokens, reason = auggie_meter.log_reading(workspace, native if native == sid else None, env)
+        tokens, reason = log.tokens, log.reason
 
     ratio = tokens / ceiling if tokens is not None else 0.0
     if tokens is None:
@@ -1037,6 +1038,7 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
     if payload.get("tool_confirmation_pending"):
         state_lbl, state_tok = "APPROVE?", term.TokenWarn
     elif raw_state in ("working", "tool_use", "reviewing", "initializing") or ev in (
+        "PromptSubmit",
         "UserPromptSubmit",
         "PreToolUse",
         "PostToolUse",

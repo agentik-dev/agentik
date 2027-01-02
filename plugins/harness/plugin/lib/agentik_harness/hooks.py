@@ -8,9 +8,13 @@ Antigravity (`--host agy`, camelCase `hooks.md` contract):
   only when the pacing band or context mark transitions into action.
 
 Auggie (`--host auggie`, `settings.json` hook contract):
-- `SessionStart`, `UserPromptSubmit`, and `Stop` render the unified single-line status
+- `SessionStart`, `PromptSubmit`, and `Stop` render the unified single-line status
   bar into top-level `systemMessage` (shown directly to the user in zero model tokens),
   appending `hookSpecificOutput.additionalContext` only at `CHECKPOINT` or `RESPAWN`.
+  In a supervised session with automatic handover on, the next `PostToolUse` asks for the handover
+  too, once. Where `context.auggie_reopen_idle` is on as well, `RESPAWN` is said there alone; where it
+  is off, each later prompt repeats the request. A `Stop` blocks nothing, since Auggie ignores that.
+  `UserPromptSubmit`, the name an older `sync` registered, is taken as `PromptSubmit`.
 - `PreToolUse` blocks edit-gated paths (`DECISIONS.md`, `CLAUDE.md`, `AGENTS.md`) and
   configured `command_guards`.
 
@@ -81,11 +85,11 @@ _SUITE_RUNNER_RE = re.compile(
 READ_GUARD_BYTES = 64 * 1024
 READ_GUARD_LINES = 250
 HANDOVER_LATCH = "handover.latch"
-# The answers where the hook has no objection. `PASS_THROUGH` is for a tool with a path to
-# check, `read_file`: agy's hooks.md says that `ask` respects a saved Always Allow there.
+# Keep normal permission handling for read_file. The general hooks guide says
+# that ask respects saved approvals.
 PASS_THROUGH = {"decision": "ask"}
-# `swarm` has no static permission resource. Since agy 1.5.27 an `ask` on such a tool prompts at
-# every call, whatever the owner saved, and is a denial in a headless run.
+# With swarm, agy 1.5.27 prompted on every ask or refused it headlessly.
+# That suggests there is no static permission resource for these calls.
 SWARM_ALLOW = {"decision": "allow"}
 
 
@@ -1061,6 +1065,11 @@ def swarm_names(args):
     return [name]
 
 
+def _swarm_action(args):
+    """The call's action, trimmed and case-folded, so a cased `kill` leaves as a cased `add` enters."""
+    return str(args.get("action") or "").strip().casefold()
+
+
 def _guard_swarm_call(payload, args, cwd, env):
     """PreToolUse on `swarm`: deny a new wave past the cutoff or any add past the drain cap.
 
@@ -1069,12 +1078,19 @@ def _guard_swarm_call(payload, args, cwd, env):
     PostToolUse, once the call has succeeded.
     """
     cid = payload.get("conversationId")
-    action = str(args.get("action") or "")
-    if not cid or not valid_conversation_id(cid) or action != "add":
+    if _swarm_action(args) != "add":
         return dict(SWARM_ALLOW)
+    if not isinstance(cid, str) or not valid_conversation_id(cid):
+        return {"decision": "deny", "reason": "Cannot identify the conversation for the swarm meter. "
+                "Restore the conversation ID before adding workers."}
+    meter = read_meter(cid, env) or {}
+    tokens = meter_number(meter.get("estimated_tokens"), None)
+    if tokens is None or tokens < 0:
+        return {"decision": "deny", "reason": "Cannot measure context usage. "
+                "Restore the conversation meter before adding workers."}
+    # The threshold override applies only to a measured conversation.
     if env.get("AGENTIK_ALLOW_SWARM_WAVE") == "1":
         return dict(SWARM_ALLOW)
-    meter = read_meter(cid, env) or {}
     prefs, _ = load_merged_preferences(cwd=cwd, env=env)
     ctx_cfg = prefs.get("context") or {}
     tokens, _ceiling, _respawn, cutoff, drain = _ctx_thresholds(meter, ctx_cfg)
@@ -1107,7 +1123,7 @@ def _guard_swarm_call(payload, args, cwd, env):
 def _record_swarm_call(payload, args, env):
     """PostToolUse on `swarm`: apply a successful add or kill to the meter roster."""
     cid = payload.get("conversationId")
-    action = str(args.get("action") or "")
+    action = _swarm_action(args)
     if payload.get("error") or not cid or not valid_conversation_id(cid) or action not in ("add", "kill"):
         return
     names = swarm_names(args)
@@ -1256,62 +1272,85 @@ def _handle_stop(payload, env=None):
     return {"decision": "continue", "reason": reason}
 
 
+def _auggie_tool_refusal(payload, cwd, env):
+    """Why the edit gates or the command guards refuse this call, or None."""
+    tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    tname = str(payload.get("tool_name") or tool.get("name") or "").lower()
+    tinput = (
+        payload.get("tool_input")
+        if isinstance(payload.get("tool_input"), dict)
+        else (tool.get("args") if isinstance(tool.get("args"), dict) else {})
+    )
+    if any(k in tname for k in ("write", "edit", "save", "str-replace", "create")):
+        target = (
+            tinput.get("path")
+            or tinput.get("file_path")
+            or tinput.get("Path")
+            or tinput.get("TargetFile")
+        )
+        if target and env.get("AGENTIK_ALLOW_GATED_EDIT") != "1":
+            gated, gfile = is_gated_path(target, cwd=cwd)
+            if gated:
+                why = (
+                    "%s is protected by %s; update DECISIONS.md through `agentik decisions` "
+                    "and regenerate via `agentik harness render` rather than editing directly."
+                    % (os.path.basename(str(target)), gfile)
+                )
+                return why
+    if tname in ("bash", "launch-process", "run_command", "shell"):
+        cmd_line = str(
+            tinput.get("command") or tinput.get("CommandLine") or ""
+        )
+        why = _check_command_guards(cmd_line, cwd, env=env)
+        if why:
+            return why
+    return None
+
+
 def handle_auggie_hook_event(event, payload, env=None):
     """Handle Auggie (`settings.json`) lifecycle events and emit the single-line status bar."""
     env = os.environ if env is None else env
     payload = dict(payload or {})
+    sent = event
+    if event in drivers.AUGGIE_PROMPT_EVENTS:
+        # One event under two names; the reply names the one the host sent.
+        if payload.get("hook_event_name") in drivers.AUGGIE_PROMPT_EVENTS:
+            sent = payload["hook_event_name"]
+        event = payload["hook_event_name"] = "PromptSubmit"
     cwd = _resolve_hook_workspace(payload, env=env) or (payload.get("cwd") or safe_getcwd())
 
     if event == "PreToolUse" and not cwd:
         return pretool.auggie_deny("Cannot check tool use without a working directory.")
-    if event == "PreToolUse" and env.get("AGENTIK_AUGGIE_LAUNCH"):
-        from .auggie_session import observe
-        observe(event, payload, _hook_contract("auggie", payload, env=env).session_id, None, env, cwd)
-
+    supervised = bool(env.get("AGENTIK_AUGGIE_LAUNCH"))
     if event == "PreToolUse":
-        tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-        tname = str(payload.get("tool_name") or tool.get("name") or "").lower()
-        tinput = (
-            payload.get("tool_input")
-            if isinstance(payload.get("tool_input"), dict)
-            else (tool.get("args") if isinstance(tool.get("args"), dict) else {})
-        )
-        if any(k in tname for k in ("write", "edit", "save", "str-replace", "create")):
-            target = (
-                tinput.get("path")
-                or tinput.get("file_path")
-                or tinput.get("Path")
-                or tinput.get("TargetFile")
-            )
-            if target and env.get("AGENTIK_ALLOW_GATED_EDIT") != "1":
-                gated, gfile = is_gated_path(target, cwd=cwd)
-                if gated:
-                    why = (
-                        "%s is protected by %s; update DECISIONS.md through `agentik decisions` "
-                        "and regenerate via `agentik harness render` rather than editing directly."
-                        % (os.path.basename(str(target)), gfile)
-                    )
-                    return pretool.auggie_deny(why)
-        if tname in ("bash", "launch-process", "run_command", "shell"):
-            cmd_line = str(
-                tinput.get("command") or tinput.get("CommandLine") or ""
-            )
-            why = _check_command_guards(cmd_line, cwd, env=env)
-            if why:
-                return pretool.auggie_deny(why)
+        why = _auggie_tool_refusal(payload, cwd, env)
+        if supervised:
+            from .auggie_session import observe
+            # No end is sent for a call that is denied here, so it opens none. The workspace is read
+            # as for the other events, since the record refuses an event from a second one.
+            workspace = _resolve_hook_workspace(payload, env=env, status=True, host="auggie")
+            observe(event, payload, _hook_contract("auggie", payload, env=env).session_id, None, env,
+                    workspace, denied=why is not None)
+        return {"continue": True} if why is None else pretool.auggie_deny(why)
+    if event == "PostToolUse" and not supervised:
         return {"continue": True}
 
-    if event in ("SessionStart", "UserPromptSubmit", "PreInvocation", "Stop"):
+    if event in ("SessionStart", "PromptSubmit", "PreInvocation", "Stop", "PostToolUse"):
         payload.setdefault("hook_event_name", event)
         line, reading = statusline_with_state(payload, color=True, host="auggie", env=env)
         contract = _hook_contract("auggie", payload, env=env)
         mark = reading["mark"]
-        opted_out = False
+        opted_out = at_a_tool_alone = False
         if mark == "RESPAWN":
             prefs, _ = preferences_or_defaults(cwd=cwd, env=env)
             opted_out = _handover_opted_out(prefs.get("context"), "auto_handover_interactive")
+            if supervised and not opted_out:
+                from .auggie_session import launch_state, reopens_idle
+                # The reopening stands behind a request that is not followed. Without it, prompts ask too.
+                at_a_tool_alone = reopens_idle(prefs.get("context")) and launch_state(
+                    payload, contract.session_id, reading["workspace"], env) is not None
         notice = ""
-        if mark in ("CHECKPOINT", "RESPAWN") and event in ("SessionStart", "UserPromptSubmit"):
+        if mark in ("CHECKPOINT", "RESPAWN") and event in ("SessionStart", "PromptSubmit"):
             tok_k = round(reading["tokens"] / 1000)
             ceil_k = round(reading["ceiling"] / 1000)
             if opted_out:
@@ -1321,6 +1360,8 @@ def handle_auggie_hook_event(event, payload, env=None):
                     "with ## Next act and use agentik harness respawn --handover FILE."
                     % (tok_k, ceil_k)
                 )
+            elif at_a_tool_alone:
+                notice = ""
             elif mark == "RESPAWN":
                 notice = (
                     "Agentik context meter reached RESPAWN (%dk/%dk tokens). "
@@ -1335,18 +1376,15 @@ def handle_auggie_hook_event(event, payload, env=None):
                     "Finish the current unit cleanly and prepare handover before %dk."
                     % (tok_k, ceil_k, round(reading["ceiling"] * reading["respawn_pct"] / 1000))
                 )
-        resp = {"systemMessage": line, "continue": True}
-        if env.get("AGENTIK_AUGGIE_LAUNCH"):
+        resp = {"continue": True} if event == "PostToolUse" else {"systemMessage": line, "continue": True}
+        if supervised:
             from .auggie_session import observe
             # Still observe idle and pending approvals when automatic handover is disabled.
-            extra = observe(event, payload, contract.session_id, None if opted_out else mark,
-                            env, reading["workspace"])
-            if "systemMessage" in extra:
-                extra["systemMessage"] = line + " · " + extra["systemMessage"]
-            resp.update(extra)
+            resp.update(observe(event, payload, contract.session_id, None if opted_out else mark,
+                                env, reading["workspace"]))
         if notice:
             resp["hookSpecificOutput"] = {
-                "hookEventName": event,
+                "hookEventName": sent,
                 "additionalContext": notice,
             }
         return resp
@@ -1394,21 +1432,33 @@ def cmd_hook(args, out, err):
     return _run_hook(args.event, env, host, out, err)
 
 
+def _payload(raw):
+    """(the payload, None), or ({}, why) where `raw` is no JSON object."""
+    try:
+        doc = json.loads(raw)
+        drivers._check_doc_depth(doc)
+    except RecursionError:
+        return {}, "is nested too deep"
+    except ValueError:
+        return {}, "is not JSON" if raw.strip() else "is empty"
+    return (doc, None) if isinstance(doc, dict) else ({}, "is no JSON object")
+
+
 def _run_hook(event, env, host, out, err):
     """Read the payload and answer it. A PreToolUse's exception is a denial, the whole answer
-    (R21): both hosts let a call run whose hook ended in a traceback."""
+    (R21): both hosts let a call run whose hook ended in a traceback. So is a PreToolUse payload
+    that is no JSON object (row s2-spawn-payload-fail-closed R2); another event reads it as {}."""
     payload = {}
     try:
-        raw = sys.stdin.read()
-        try:
-            doc = json.loads(raw) if raw.strip() else {}
-            drivers._check_doc_depth(doc)
-        except (ValueError, RecursionError):
-            doc = {}
-        if isinstance(doc, dict):
-            payload = doc
+        payload, unread = _payload(sys.stdin.read())
         if event == "PreToolUse":
             pretool.note_call(payload, env, host)
+            if unread:
+                said, why, code = pretool.denial(
+                    pretool.UNREAD, pretool.call_of(payload, env, host), what=unread)
+                err.write(why)
+                out.write(said)
+                return code
         said, code = json.dumps(handle_hook_event(event, payload, env=env, host=host)) + "\n", 0
     except Exception as e:  # noqa: BLE001 - fails closed
         if event != "PreToolUse":

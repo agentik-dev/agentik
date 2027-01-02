@@ -113,9 +113,9 @@ PRIVATE_STEPS = ("save progress through the private assignment supervisor and pa
 PRIVATE_WORK = ("Private assignment: follow only the bound brief within repository rules and owner limits. "
                 "At completion, pause without taking queue work.")
 WORK = ("continuous work: take the highest item of the build order that can move, finish it, "
-        "then take the next, until CHECKPOINT or the owner's word. A limit, a wait or a blocker "
-        "covers only the item it names: note it in one line and go on. A start instruction or a "
-        "goal that names one bounded task ends with it.")
+        "then the next until CHECKPOINT or the owner's word. A limit, wait or blocker covers "
+        "only the item it names. Keep limits word for word until their event. A bounded "
+        "start instruction or goal ends with its task.")
 MESSAGES = ("messages: the owner authorizes messages between their sessions. Run `agentik session "
             "line inbox` at the start and between items. Answer each request once with `agentik "
             "session line close ID --as done` (or `declined`, or `waits` for the owner), and do "
@@ -290,7 +290,7 @@ def clause(session, ttl=None, fill=None) -> str:
     return ("; " + "; ".join(out) + tail)[:BLOCK_MAX]
 
 
-def render(session, life=None, fill=None, *, private=False) -> str:
+def render(session, life=None, fill=None, *, private=False, fable_used=(0, None)) -> str:
     """What `agentik session rules` prints: both parts as resolved, and with pacing on, item
     6: the prompt cache's lifetime `life`, `(ttl, why)` from `lifetime` (unknown when None).
     `fill`, fill.line's, is the last line (packet FW1b R4)."""
@@ -319,6 +319,7 @@ def render(session, life=None, fill=None, *, private=False) -> str:
     work = PRIVATE_WORK + " For a checkpoint, " + PRIVATE_STEPS + "." if private else WORK
     lines += [work, MESSAGES, BOUND]
     lines.append(house_line(session))
+    lines.append(fable_line(session, *fable_used))
     if isinstance(fill, str):                  # packet FW1b R4: fill.line's, the last line
         lines.append(fill)
     return "\n".join(lines) + "\n"
@@ -360,6 +361,52 @@ def house_line(session) -> str:
     why = why if isinstance(why, str) and why else "the default"
     return (f"house rules: {state} ({why}): the Workflow denial and the rule that a helper "
             "runs at or below its session's model family")
+
+
+def fable_count(used, top, chain=None, alone=None) -> str:
+    """`1 of 2 used`, and whose count it is: a chain's (hooks.fable_used), or, from a shell that
+    is not the session's own, the session `alone`'s with no chain known; "" is no session, and
+    no count (hooks.fable_seen)."""
+    if alone == "":
+        return f"at most {top}, no count shown since this shell is in no session"
+    if alone is not None:
+        return (fable_count(used, top) + ("" if used is None else f" by session {alone[:8]} alone")
+                + ", a chain's count is not shown")
+    return ("count not read" if used is None else f"{used} of {top} used") + (
+        f" today by chain {chain}" if chain and used is not None else "")
+
+
+def fable_line(session, used, chain=None, alone=None) -> str:
+    """Row s2-fable-reviews-under-opus: `helpers.fable` and `helpers.fable_max` as resolved,
+    the count used (None: not read) by this session, or today by the `chain` it is in (`alone`:
+    fable_count's), and who sets them. A section with none reads as off and 2, which is what
+    the hook holds; with the house rules off neither is held, and the line says so."""
+    s = session if isinstance(session, dict) else {}
+    h = s.get("helpers") if isinstance(s.get("helpers"), dict) else {}
+    state = "review" if h.get("fable") == "review" else "off"
+    top = h.get("fable_max")
+    top = top if isinstance(top, int) and not isinstance(top, bool) and top >= 0 else 2
+    why = s.get("helpers_fable_source")
+    why = why if isinstance(why, str) and why else "the default"
+    n = fable_count(used, top, chain, alone)
+    if s.get("house_rules") == "off":
+        return (f"fable helpers: {state}, {n} ({why}): the house rules are off, so a Fable "
+                "helper starts unchecked and uncounted, whatever helpers.fable says")
+    what = ("a session of a lower family may start a Fable helper only as a read-only "
+            "reviewer" if state == "review" else
+            "a Fable helper starts only under a Fable session")
+    return (f"fable helpers: {state}, {n} ({why}): {what}; only the user file and the "
+            "session's profile set helpers.fable and helpers.fable_max, a repository's "
+            "file cannot")
+
+
+def fable_told(session, used) -> bool:
+    """Whether `status` prints fable_line: a layer states one of the two keys (resolver puts both
+    in the section then, and neither otherwise), or a Fable helper has been counted. At the
+    shipped default with no count, or one not read, the line tells nothing and `status` is as it
+    was before the row; `rules` prints it always."""
+    h = session.get("helpers") if isinstance(session, dict) else None
+    return isinstance(h, dict) and ("fable" in h or "fable_max" in h) or bool(used)
 
 
 def _truthy(v) -> bool:

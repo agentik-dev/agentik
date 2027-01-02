@@ -521,8 +521,10 @@ def test_the_acceptance_takes_it_once_where_the_launch_opted_in(box, stage):
     w, tag = _hook(box, work=True)
     text = codex_wake.wording(stage, tag)
     assert not blocked(w.submit(text)) and not w.marker.exists()
+    # Main's acceptance also names the turn it began (merge brief 2, item 1).
     assert json.loads((w.home / "wake-accepted.json").read_text()) == {"thread": SID,
-                                                                       "turn": "turn-1"}
+                                                                       "turn": "turn-1",
+                                                                       "began": "turn-2"}
     assert blocked(w.submit(text, "turn-3"))
 
 

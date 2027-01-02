@@ -146,10 +146,20 @@ fi
 [ -n "$RESPEAK_PY" ] || { echo "respeak-check: no python3 with PyYAML found; set RESPEAK_PYTHON or install PyYAML" >&2; exit 2; }
 export CLAUDE_PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-$plugin_root_default}"
 resolver="$script_dir/respeak-config.py"
+# The files git lists for these pathspecs, in `listed`. A read that failed is no empty list: git's
+# own line, asked for once more as git_failure below asks, and exit 2.
+git_list() {
+  listed="$(git ls-files --cached --others --exclude-standard -- "$@" 2>/dev/null)" && return 0
+  local status=$?
+  git ls-files --cached --others --exclude-standard -- "$@" 2>&1 >/dev/null | tail -n 5 >&2
+  echo "respeak-check: git ls-files exited $status; the files to check are not known" >&2
+  exit 2
+}
 named="${#files[@]}"
 if [ "${#files[@]}" -eq 0 ]; then
   git rev-parse --show-toplevel >/dev/null 2>&1 || { echo "respeak-check: not in a git repository; name the files to check" >&2; exit 2; }
-  while IFS= read -r f; do [ -n "$f" ] && files+=("$f"); done < <(git ls-files --cached --others --exclude-standard -- '*.md' '*.markdown' '*.mdx' 2>/dev/null | sort -u)
+  git_list '*.md' '*.markdown' '*.mdx'
+  while IFS= read -r f; do [ -n "$f" ] && files+=("$f"); done < <(printf '%s\n' "$listed" | sort -u)
 fi
 if [ "${#files[@]}" -eq 0 ]; then
   if [ "$json_mode" -eq 1 ]; then
@@ -200,10 +210,11 @@ for g in ((d.get("editorial_pass") or {}).get("verify") or {}).get("paths") or [
     print(g)
 ' 2>/dev/null)
   if [ "${#globs[@]}" -gt 0 ]; then
+    git_list "${globs[@]}"
     while IFS= read -r f; do
       case "$f" in ""|*.md|*.markdown|*.mdx) continue ;; esac
       vonly+=("$f")
-    done < <(git ls-files --cached --others --exclude-standard -- "${globs[@]}" 2>/dev/null | sort -u)
+    done < <(printf '%s\n' "$listed" | sort -u)
   fi
 fi
 

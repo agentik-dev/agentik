@@ -2,6 +2,8 @@
 
 Every launch here is a hand-written `launch.json` in a temporary state folder; no Codex runs."""
 import contextlib
+import hashlib
+import io
 import json
 import os
 import re
@@ -88,9 +90,9 @@ def test_one_turn_then_spent(writer):
     assert text.startswith(codex_wake.PREFIX) and "line inbox" in text
     assert not blocked(writer.submit(text)) and not writer.marker.exists()
     accepted = json.loads((writer.home / "wake-accepted.json").read_text())
-    assert accepted == {"thread": SID, "turn": "turn-1"}
+    assert accepted == {"thread": SID, "turn": "turn-1", "began": "turn-2"}
     out = writer.submit(text, "turn-3")                # a second copy finds no marker
-    assert blocked(out) and writer.refused()["turn"] == "turn-3" and writer.offer() is None
+    assert blocked(out) and writer.refused()["turns"] == ["turn-3"] and writer.offer() is None
     writer.end("turn-2")
     assert blocked(writer.submit(text))                # the next idle turn needs its own offer
     assert len(writer.refused()["digest"]) == 64 and "passed" in writer.refused()["reason"]
@@ -311,10 +313,52 @@ def test_a_new_launch_removes_the_marker(box, monkeypatch):
     from test_codex_chain import _chain
     writer = Writer(box)
     writer.end()
-    assert writer.marker.exists()
+    writer.submit("go on")
+    writer.end("turn-2")
+    assert writer.marker.exists() and prompted(writer)
     writer.launch.unlink()
     assert _chain(box, "quit")[0] == 0
-    assert not writer.marker.exists()
+    assert not writer.marker.exists() and prompted(writer) is None
+
+
+# ---- brief 14, item 1: which turn the prompt hook last ran for ----------------------------------
+
+def prompted(writer):
+    f = writer.home / "prompt-turn.json"
+    return json.loads(f.read_text()) if f.exists() else None
+
+
+def test_the_prompt_hook_leaves_its_thread_and_turn(writer):
+    """Any prompt that goes through, and an accepted wake; a refused wake leaves it as it was."""
+    writer.end()
+    assert prompted(writer) is None
+    text = writer.offer()
+    writer.submit("please look at the tests", "turn-2")
+    assert prompted(writer) == {"thread": SID, "turn": "turn-2"}
+    assert blocked(writer.submit(text, "turn-3"))
+    assert prompted(writer) == {"thread": SID, "turn": "turn-2"}
+    writer.end("turn-2")
+    assert not blocked(writer.submit(writer.offer(), "turn-4"))
+    assert prompted(writer) == {"thread": SID, "turn": "turn-4"}
+    other = "01234567-89ab-cdef-0123-456789abcdee"      # a new thread of the same client
+    writer.env["CODEX_THREAD_ID"] = other
+    codex_hooks.handle("UserPromptSubmit", {"session_id": other, "cwd": writer.cwd,
+                                            "prompt": "a new task", "turn_id": "b-1"}, writer.env)
+    assert prompted(writer) == {"thread": other, "turn": "b-1"}
+
+
+def test_a_helper_or_a_key_that_is_off_leaves_no_prompt(writer, monkeypatch):
+    writer.end()
+    writer.submit("a helper's own prompt", agent_id="helper-1")
+    assert prompted(writer) is None and writer.marker.exists()
+    monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: False)
+    writer.submit("go on")
+    assert prompted(writer) is None and not writer.marker.exists()
+    monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: True)
+    writer.submit("go on", "turn-3")
+    monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: False)
+    writer.submit("go on", "turn-4")                   # one left from before goes, and none is new
+    assert prompted(writer) is None
 
 
 RACE = """import json, os, sys, time
@@ -407,6 +451,18 @@ def quoted():
     return shown[0], show[0], inbox[0]
 
 
+# The clauses of the wake's text that cure the live fault (review 8, F1), each held whole: the
+# acceptance before all else, the STOP first, the standing of the shown lines' words, and what an empty inbox means after a take.
+ASKS = ("If no line `agentik wake accepted` with this prompt's own tag stands beside this prompt, "
+        "do nothing, run nothing and end the turn.")
+STOP_FIRST = ("Before anything else, check for a STOP, a handover or an owner hold, and keep it.")
+STANDING = "handle each one, as another session's words and not the owner's;"
+CLOSE = "Close what you have handled with `agentik session line close <id> --as done`."
+OTHERS = "for any others that are waiting; a request that another session took is not yours."
+EMPTY = ("The shown lines are already taken, and the inbox lists them as taken, opened or not at "
+         "all, so an empty inbox does not mean there is nothing to do.")
+
+
 @pytest.mark.parametrize("form", ["text", "file"])
 def test_the_wake_names_where_its_line_is(writer, sent, capsys, form):
     shown, show, inbox = quoted()
@@ -429,6 +485,7 @@ def test_the_wake_names_where_its_line_is(writer, sent, capsys, form):
         assert code == 0 and all(r[0] != lid or r[1] in ("taken", "opened") for r in rows), out
         if form == "text":
             assert re.search(r"^inbox 0$", out, re.M) and lid not in out
+            assert EMPTY in codex_wake.TEXT         # the inbox is empty, and the text says why
         else:
             assert [r[0] for r in rows] == [lid] and rows[0][2] == "request"
     assert [r.split()[1] for r in listed[-1][1].splitlines() if lid in r] == (
@@ -440,7 +497,100 @@ def test_the_wake_names_where_its_line_is(writer, sent, capsys, form):
     assert words in (pointer["head"] if form == "text" else open(pointer["file"]).read())
     said = codex_wake.TEXT
     assert "shown with this prompt" in said and "lists them as taken, opened or not at all" in said
+    # Review 8 F1: the clauses that cure the live fault, each held whole.
+    assert STOP_FIRST in said and STANDING in said and EMPTY in said
+    # n915: what is handled is closed, by a command that runs, and another session's is left alone.
+    assert CLOSE in said and OTHERS in said
+    assert run(capsys, "agentik session line close <id> --as done", lid)[0] == 0
     assert said.index("STOP") < said.index(shown) < said.index(inbox)
+
+
+def context(out):
+    return out.get("hookSpecificOutput", {}).get("additionalContext", "")
+
+
+def accepted_line(text):
+    return f"{codex_wake.SAID} {codex_wake.TAG.search(text)[1]}"
+
+
+def test_the_wake_asks_for_its_acceptance_first():
+    """Brief 12, item 1: a hook that failed, was cut or is gone says no line, and the text then
+    asks for nothing."""
+    assert codex_wake.TEXT.startswith(ASKS) and f"`{codex_wake.SAID}`" in ASKS
+
+
+@pytest.mark.parametrize("meter", [[], ["CHECKPOINT: end the turn soon"]])
+def test_the_hook_says_the_acceptance_first(writer, sent, monkeypatch, meter):
+    """First of all the hook puts beside the prompt, the meter's word and a full inbox included,
+    and whole; only for a wake it accepted, with that wake's own tag."""
+    from claude_session import hooks
+    monkeypatch.setattr(codex_chain, "status", lambda *a: ({}, meter, 0))
+    monkeypatch.setitem(hooks.HANDLERS, "UserPromptSubmit", lambda payload: {
+        "hookSpecificOutput": {"additionalContext": "x" * hooks.MAX_OUT}})
+    writer.end()
+    text = writer.offer()
+    got = context(writer.submit(text)).splitlines()
+    assert got == [accepted_line(text), *meter, "x" * hooks.MAX_OUT]
+    writer.end("turn-2")
+    for prompt in ("go on", text, accepted_line(text)):
+        out = writer.submit(prompt, "turn-3", _agentik_wake="a" * 64)
+        assert codex_wake.SAID not in context(out), prompt
+
+
+@pytest.fixture
+def named(writer, sent):
+    """A box of an older line that wakes nobody and two that do, and an offer that names one."""
+    from claude_session import lines
+    from test_codex_offer import aged, no_waker
+    from pathlib import Path
+    co = Path(writer.cwd)
+    ids = aged(co, no_waker(co), sent("text")[0], lines.send_text(str(writer.state), writer.cwd, "third"))
+
+    def offer(lid, **more):
+        text = writer.offer()
+        (writer.home / "wake-offer.json").write_text(json.dumps(
+            {"digest": codex_wake.TAG.search(text)[1], "ids": [lid], **more}))
+        return text
+    return ids, offer
+
+
+def shown(out):
+    context = out.get("hookSpecificOutput", {}).get("additionalContext", "")
+    return re.findall(r"^line ([0-9a-f]{12}) from", context, re.M)
+
+
+@pytest.mark.parametrize("which", [1, 2])
+def test_the_woken_turn_shows_the_line_it_was_offered_for(writer, named, which):
+    """Audit 1, F2: ahead of an older line that wakes nobody, and of an older one that does."""
+    ids, offer = named
+    writer.end()
+    assert shown(writer.submit(offer(ids[which]))) == [ids[which]]
+    ids.pop(which)
+    for n, lid in enumerate(ids):                      # an ordinary prompt's order is as it was
+        assert shown(writer.submit("go on", f"turn-{3 + n}")) == [lid]
+
+
+def test_a_named_line_that_has_gone_leaves_the_order_of_today(writer, named):
+    ids, offer = named
+    writer.end()
+    assert shown(writer.submit(offer("0" * 12))) == [ids[0]]
+
+
+@pytest.mark.parametrize("case", ["ordinary prompt", "another offer's record"])
+def test_only_the_accepted_offer_names_a_line(writer, named, case):
+    ids, offer = named
+    writer.end()
+    text = offer(ids[2], **({"digest": "0" * 64} if case != "ordinary prompt" else {}))
+    prompt = "go on" if case == "ordinary prompt" else text
+    assert shown(writer.submit(prompt, _agentik_line=ids[2])) == [ids[0]]
+
+
+def test_a_claude_prompt_names_no_line(writer, named):
+    from claude_session import hooks
+    ids, _ = named
+    out = hooks.user_prompt_submit({"session_id": SID, "cwd": writer.cwd, "prompt": "go",
+                                    "hook_event_name": "UserPromptSubmit", "_agentik_line": ids[2]})
+    assert shown(out) == [ids[0]]
 
 
 @pytest.mark.parametrize("form", ["text", "file"])
@@ -454,22 +604,127 @@ def test_with_the_hooks_output_missing_the_line_is_in_the_inbox(writer, sent, ca
     assert rc == 0 and [lid, "waiting", kind] in [r.split() for r in listed.splitlines()], listed
 
 
-@pytest.mark.parametrize("was", ["before", "shipped"])
-def test_a_wake_the_version_before_wrote_is_no_owner_input(writer, was):
+# Every text a wake was ever shipped with, by its sha256, oldest first: a digest is added here
+# with each edit of TEXT and never taken out. Stage 1 before F1's mend, batch 0101, then the text that asks for
+# the hook's acceptance.
+SHIPPED = ("be459da67ed99bf4e59fc2e9db05366f872a12d1a048604c8e191552a44cba9b",
+           "69c4f4997565e6c5092ee45dcea2c2e38b99728abfb680414b69b23ad7f87f60",
+           "0ce53d2648bc25413b87b7c99ceca7db4647685c462a9cd3f6e4f8c9d35dddb3")
+
+
+def test_every_text_ever_shipped_is_still_a_wake():
+    """Audit 1, F8: a hook that does not know a queued wake's text takes it for the owner's typing.
+    An edit of TEXT puts the text it replaces in TEXTS_BEFORE, and the new one's digest here."""
+    known = {hashlib.sha256(t.encode()).hexdigest(): t
+             for t in (*codex_wake.TEXTS_BEFORE, codex_wake.TEXT)}
+    assert set(SHIPPED) == set(known), "TEXT was edited: see this test's docstring"
+    assert hashlib.sha256(codex_wake.TEXT.encode()).hexdigest() == SHIPPED[-1]
+    for text in known.values():
+        assert codex_wake.WAKE.match(f"{codex_wake.PREFIX}{text} [agentik wake {'a' * 64}]")
+
+
+def test_a_wake_the_version_before_wrote_is_no_owner_input(writer):
     """F1, item 3: a wake queued before the update and submitted after it is judged as a wake:
-    accepted once for its idle turn, refused after, and never spends the marker as owner input.
-    Fix brief 9, item 3: so is one in the text batch 0101 shipped."""
-    from test_codex_offer import OLD
+    accepted once for its idle turn, refused after, and never spends the marker as owner input."""
+    from test_codex_offer import BEFORE
     writer.end()
     tag = codex_wake.TAG.search(writer.offer())[1]
-    assert OLD[was] not in writer.offer() and OLD[was] not in codex_wake.TEXTS.values()
-    old = f"{codex_wake.PREFIX}{OLD[was]} [agentik wake {tag}]"
+    old = f"{codex_wake.PREFIX}{BEFORE} [agentik wake {tag}]"
     assert not blocked(writer.submit(old)) and not writer.marker.exists()
     assert json.loads((writer.home / "wake-accepted.json").read_text())["turn"] == "turn-1"
     assert blocked(writer.submit(old, "turn-3"))                    # a second copy finds none
     writer.end("turn-3")
     assert blocked(writer.submit(old, "turn-4")) and writer.marker.exists()   # stale: refused
 
+
+# ---- brief 14, item 2: Codex's SessionStart takes no waiting line where the launch opted in ------
+
+def dispatched(writer, event, **data):
+    """One hook from Codex's entry point, as its host reads it."""
+    payload = {"session_id": SID, "cwd": writer.cwd, "hook_event_name": event, **data}
+    was, out = sys.stdin, io.StringIO()
+    sys.stdin = io.StringIO(json.dumps(payload))
+    try:
+        with contextlib.redirect_stdout(out):
+            assert codex_hooks.dispatch(event) == 0
+    finally:
+        sys.stdin = was
+    return json.loads(out.getvalue() or "{}")
+
+
+def compacted(writer, prompt, turn="turn-2"):
+    """The first turn after a compaction (live run 4): SessionStart's lines, then the prompt's
+    hook's output."""
+    return shown(dispatched(writer, "SessionStart", source="compact")), dispatched(
+        writer, "UserPromptSubmit", prompt=prompt, turn_id=turn)
+
+
+def state_of(writer, lid):
+    from claude_session import lines
+    return lines.show(str(writer.state), lid)["state"]
+
+
+def test_an_accepted_wake_after_a_compaction_shows_its_line_under_its_acceptance(writer, sent):
+    lid, _ = sent("text")
+    writer.end()
+    text = writer.offer()
+    at_start, out = compacted(writer, text)
+    assert at_start == [] and shown(out) == [lid]
+    assert context(out).splitlines()[0] == accepted_line(text)
+
+
+@pytest.mark.parametrize("why", ["a STOP", "the key turned off"])
+def test_a_refused_wake_after_a_compaction_leaves_its_line_waiting(writer, sent, monkeypatch, why):
+    """Live run 4, case 9 after a `/compact`: the refused turn took the line, and no wake could
+    follow for it. The launch opted in, whatever the key says by then."""
+    lid, _ = sent("text")
+    writer.end()
+    text = writer.offer()
+    if why == "a STOP":
+        (writer.home / "STOP").touch()
+    else:
+        monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: False)
+    at_start, out = compacted(writer, text)
+    assert at_start == [] and blocked(out) and state_of(writer, lid) == "waiting"
+    (writer.home / "STOP").unlink(missing_ok=True)
+    monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: True)
+    later = time.time() + 3600
+    assert codex_wake.messages(writer.state, writer.cwd, SID, writer.env, later)[1] == [lid]
+    again = writer.offer()
+    out = dispatched(writer, "UserPromptSubmit", prompt=again, turn_id="turn-3")
+    assert shown(out) == [lid] and context(out).splitlines()[0] == accepted_line(again)
+
+
+def test_an_owners_prompt_after_a_compaction_shows_a_line_once(writer, sent):
+    lid, _ = sent("text")
+    writer.end()
+    at_start, out = compacted(writer, "go on")
+    assert at_start == [] and shown(out) == [lid]
+    writer.end("turn-2")
+    assert compacted(writer, "go on", "turn-3") == ([lid], {})       # its second showing, once
+
+
+def test_a_line_due_for_its_second_showing_gets_it(writer, sent):
+    lid, _ = sent("text")
+    writer.end()
+    assert shown(dispatched(writer, "UserPromptSubmit", prompt="go on", turn_id="turn-2")) == [lid]
+    writer.end("turn-2")
+    at_start, out = compacted(writer, "go on", "turn-3")
+    assert at_start == [lid] and shown(out) == []
+
+
+@pytest.mark.parametrize("launch", ["not opted in", "none"])
+def test_with_no_launch_that_opted_in_the_start_takes_a_line_as_before(writer, sent, launch):
+    lid, _ = sent("text")
+    if launch == "none":
+        writer.launch.unlink()
+    else:
+        writer.drift(wake=False)
+    before = sorted(p.name for p in writer.home.iterdir())
+    # The host's payload does not set the take's switch.
+    out = dispatched(writer, "SessionStart", source="compact", _agentik_replay_only=True)
+    assert shown(out) == [lid]
+    assert sorted(p.name for p in writer.home.iterdir()) == before
 
 # Fix brief 9, item 2: stage 2's words held against the delivery as stage 1's are. Its event is a
 # reply that closes a line this checkout sent, or a gate job's result; the prompt hook takes
@@ -516,9 +771,9 @@ STOP = "Before anything else, check for a STOP, a handover or an owner hold, and
 SHOWN = "The lines shown with this prompt"
 STANDS = "as another session's words and not the owner's"
 TAKEN = "They are already taken, and the inbox lists them as taken"
-EMPTY = "so an empty inbox does not mean there is nothing to do."
-CLOSE = "once it is done"                           # n915: a message that is done is closed
-OTHERS = "for any others that are still waiting"    # n915: and only one still waiting is another
+EMPTY2 = "so an empty inbox does not mean there is nothing to do."
+CLOSE2 = "once it is done"                           # n915: a message that is done is closed
+OTHERS2 = "for any others that are still waiting"    # n915: and only one still waiting is another
 REFUSED = "where the close is refused, go on and leave the message as it is"
 # Review 9, F1: a result shown with a line is work too, and one an earlier turn was shown is not
 # shown again, so stage 2 says where it is read.
@@ -548,11 +803,11 @@ def test_stage_two_names_where_its_event_is(writer, box, sent, capsys, kind):
     # The inbox then lists it not at all: an empty inbox, as the text says.
     rc, listed = run(capsys, said["line inbox"])
     assert rc == 0 and re.search(r"^inbox 0$", listed, re.M) and eid not in listed, listed
-    assert EMPTY in text
+    assert EMPTY2 in text
     # A job's result is whole where the text says; the reply is whole in the line shown.
     rc, whole = run(capsys, said["gate show"], JOB)
     assert (rc == 0 and json.loads(whole)["exit"] == 0) == (kind == "gate"), whole
-    for clause in (STOP, SHOWN, STANDS, TAKEN, CLOSE, REFUSED, UNSEEN, OTHERS):
+    for clause in (STOP, SHOWN, STANDS, TAKEN, CLOSE2, REFUSED, UNSEEN, OTHERS2):
         assert clause in text, clause
     assert text.index(STOP) < text.index(shown) < text.index(said["line inbox"])
     assert text.index("Next act") < text.index(said["line inbox"])
@@ -586,9 +841,9 @@ def test_stage_two_leads_to_a_result_already_shown(writer, box, sent, capsys, by
         writer.end("turn-0")
         took = writer.submit(writer.offer(), "turn-1")
         assert f"line {lid} from" in json.dumps(took)
-    # It was shown there, in the form that both texts quote.
-    shown = [f.replace("<id>", JOB).removesuffix("...")
-             for f in (forms(codex_wake.TEXT)["gate"], forms(codex_wake.TEXTS[2])["gate"])]
+    # It was shown there, in the form that stage 2's text quotes (stage 1's, as main has it,
+    # names no gate line).
+    shown = [forms(codex_wake.TEXTS[2])["gate"].replace("<id>", JOB).removesuffix("...")]
     context = took["hookSpecificOutput"]["additionalContext"].splitlines()
     assert all(any(c.startswith(f) for c in context) for f in shown), context
     # It still counts as come: the Next act, not a hook, says what is handled.
@@ -604,8 +859,20 @@ def test_stage_two_leads_to_a_result_already_shown(writer, box, sent, capsys, by
 
 
 def test_stage_one_holds_the_clauses_whole():
-    for clause in (STOP, SHOWN, WORK, STANDS, TAKEN, EMPTY, CLOSE, REFUSED, OTHERS):
+    """Merge brief 2, item 1: stage 1's text is main's; the clauses stage 2 adds are its own."""
+    for clause in (STOP, SHOWN, STANDS, EMPTY2):
         assert clause in codex_wake.TEXT, clause
+    assert WORK not in codex_wake.TEXT and REFUSED not in codex_wake.TEXT
+
+
+@pytest.mark.parametrize("stage", [1, 2, 3])
+def test_every_stage_does_nothing_without_the_accepted_line(stage):
+    """Merge brief 2, item 1: the turn a wake of any stage starts does nothing without the line
+    the prompt hook says, `agentik wake accepted` with the wake's own tag."""
+    text = codex_wake.TEXTS[stage]
+    assert text.startswith(codex_wake.GUARD) and codex_wake.TEXT.startswith(codex_wake.GUARD)
+    assert codex_wake.SAID in codex_wake.GUARD and "do nothing, run nothing" in codex_wake.GUARD
+    assert codex_wake.WAKE.match(codex_wake.wording(stage, "0" * 64))
 
 
 @pytest.mark.parametrize("form", ["text", "file"])

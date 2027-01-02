@@ -332,9 +332,7 @@ class Count:
         self.act = _digest(ready(line))
         self.commit = _left(home / COMMITTED)
         held = codex_wake.read_json(home / COUNT)
-        self.doc = d = _whole(held) if held is not None else {
-            "launch": issued, "typed": None, "at": [], "wakes": 0, "idle": 0, "out": None,
-            "base": None}
+        self.doc = d = _whole(held) if held is not None else _fresh(issued)
         before = json.dumps(d)
         self._settle(launch, _left(home / TYPED))
         if held is not None and json.dumps(d) != before:
@@ -384,7 +382,7 @@ class Count:
     def spend(self, stage, now):
         """One more, kept before it is sent. Raises OSError where it cannot be."""
         d = self.doc
-        d["at"] = [[at, s] for at, s in d["at"] if abs(now - at) < waiter.HOUR][-15:] + [[now, stage]]
+        _stamp(d, stage, now)
         if stage == 3:
             d["wakes"] += 1
             d["out"] = {"thread": self.idle_turn["thread"], "turn": self.idle_turn["turn"],
@@ -394,6 +392,15 @@ class Count:
 
     def write(self):
         store.write_private(self.home / COUNT, json.dumps(self.doc))
+
+
+def _fresh(issued):
+    return {"launch": issued, "typed": None, "at": [], "wakes": 0, "idle": 0, "out": None,
+            "base": None}
+
+
+def _stamp(d, stage, now):
+    d["at"] = [[at, s] for at, s in d["at"] if abs(now - at) < waiter.HOUR][-15:] + [[now, stage]]
 
 
 def _digest(act):
@@ -417,11 +424,15 @@ def _whole(d):
 
 def ended(home, started):
     """What the wake for ready work came to: `started` for one a failed hook let through, which
-    counts as an accepted one, else one that never began a turn."""
+    counts as an accepted one, else one that never began a turn, refused or never queued: that
+    one is no wake for `wakes` and `idle`, and stays one of the hour's."""
     with suppress(OSError, ValueError, RecursionError):
         doc = codex_wake.read_json(home / COUNT)
         if doc and _whole(doc)["out"]:
-            doc["out"] = dict(doc["out"], started=True) if started else None
+            if started:
+                doc["out"] = dict(doc["out"], started=True)
+            else:
+                doc.update(out=None, wakes=max(0, doc["wakes"] - 1))
             store.write_private(home / COUNT, json.dumps(doc))
 
 
@@ -431,7 +442,6 @@ class Work:
     def __init__(self, chain, launch, checkout, thread, issued, read=None):
         self.cwd, self.directory = chain.cwd, launch.get("charter_dir")
         self.state, self.checkout, self.thread = chain.state, checkout, thread
-        self.unbound = launch.get("unattended") is True
         read = read or Texts()
         self.look = lambda: act(self.cwd, self.directory, own(chain.home, launch, thread, read),
                                 read)
@@ -445,11 +455,8 @@ class Work:
         `ended_at` is the last turn's end, refused turns left out, and `asked` the idle turn
         ready work was offered for last."""
         idle = self.idle
-        # An unattended chain's are held by the count alone: four an hour over all stages
-        # where a wake for ready work is among them (Session ADR 28, design/71 section 5).
-        if not self.unbound and waiter._spent(
-                waiter._wakes(self.state, self.checkout, self.thread)["at"], now):
-            return None
+        # The hour of an attended chain holds every offer before this look (`Offers._held`, by
+        # `codex_wake.bounded`); an unattended one's is `Count.why_not`'s alone.
         name = named(self.line)
         if (name and name not in waiter.used(self.state, self.checkout, self.thread)
                 and arrived(self.state, self.checkout, name)):

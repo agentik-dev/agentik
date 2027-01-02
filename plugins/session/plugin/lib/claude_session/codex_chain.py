@@ -205,6 +205,11 @@ def handoff_path(folder, gen):
 
 TRANSITION = "transition.lock"
 IDLE = "idle-turn.json"            # design/71 section 4: the marker of an idle turn
+PROMPT_TURN = "prompt-turn.json"     # the thread and turn the prompt hook last ran for
+# What became of one `codex queue` (design/71 section 5), its wait, and the ID it prints.
+QUEUED, NOT_QUEUED, UNKNOWN = "queued", "not queued", "unknown"
+QUEUE_WAIT = 30
+_QUEUED_AS = re.compile(rb"Queued message ([A-Za-z0-9_-]{1,128}) ")
 
 
 @contextlib.contextmanager
@@ -418,23 +423,39 @@ class Effects(ProcessEffects):
             return False
         return True
 
-    def queue(self, thread: str, text: str) -> bool:
-        """design/71 section 5: put one prompt on the client's own thread, never a resume."""
+    def queue(self, thread: str, text: str) -> tuple:
+        """design/71 section 5: put one prompt on the client's own thread, never a resume. Gives
+        (QUEUED, the ID Codex printed or None), (NOT_QUEUED, None) where `codex` could not be
+        started, and (UNKNOWN, None) for all else: what it stored before it failed may arrive."""
         try:
-            return subprocess.run(["codex", "queue", "--thread", thread, "--message", text],
-                                  stdin=subprocess.DEVNULL, capture_output=True,
-                                  timeout=30).returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
+            proc = subprocess.Popen(["codex", "queue", "--thread", thread, "--message", text],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+        except OSError:
+            return NOT_QUEUED, None
+        try:
+            out, _ = proc.communicate(timeout=QUEUE_WAIT)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            proc.kill()
+            proc.wait()
+            return UNKNOWN, None
+        finally:
+            proc.stdout.close()
+        if proc.returncode != 0:
+            return UNKNOWN, None
+        found = _QUEUED_AS.match(out)
+        return QUEUED, found and found[1].decode()
 
     def input_idle(self) -> float:
         """Seconds since the last keystroke at this terminal, as `w` reads it; infinity with no
-        terminal; OSError where it cannot be read."""
+        terminal; OSError where there is one and it cannot be asked."""
         try:
-            tty = os.ttyname(sys.stdin.fileno())
+            fd = sys.stdin.fileno()
         except (OSError, ValueError, AttributeError):
             return float("inf")
-        return max(0.0, time.time() - os.stat(tty).st_atime)
+        if not os.isatty(fd):
+            return float("inf")
+        return max(0.0, time.time() - os.stat(os.ttyname(fd)).st_atime)
 
     def tty_restore(self, attrs) -> None:
         _restore_foreground()
@@ -653,8 +674,10 @@ class Chain:
                 kid[codex_wake.LAUNCH_VAR] = self._issued
             try:
                 store.write_private(self.home / "launch.json", json.dumps(launch_doc) + "\n")
-                # design/71 section 4: a new launch removes any marker it finds.
+                # design/71 section 4: a new launch removes any marker it finds, and the
+                # turn a prompt hook ran for in the launch before.
                 (self.home / IDLE).unlink(missing_ok=True)
+                (self.home / PROMPT_TURN).unlink(missing_ok=True)
             except OSError as e:
                 return self._cannot(f"cannot advance launch.json: {e}")
             argv = command(program, self.options, f"{text} {self.tag}")
@@ -836,7 +859,7 @@ class Chain:
                     self._once("missing", f"{missing}; still looking while Codex runs")
                     continue
             if offers is not None:
-                record.skip = offers.skipped(self.home)
+                record.skip = lambda: offers.skipped(self.home)
             why = self._read_record(record)
             if why is not None:
                 continue

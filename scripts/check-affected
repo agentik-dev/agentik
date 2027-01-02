@@ -17,8 +17,12 @@ Lines come in components.tsv's order. --run first resolves each printed componen
 and tools (the preflight, NEEDS and RESOLVES below: each python3 a Makefile resolves is resolved
 the same way and run once, under a second for all twelve) and stops at once, exit 2, with one
 line per missing one: the component, the path and the fix; --preflight does that alone and runs
-no check. --run then runs `make -C <prefix> check` for each printed
-component in turn and exits with the first failure's code; `root` runs nothing here, since the
+no check. --run then runs `make -C <prefix> plugin-version-check` for each printed component
+whose Makefile has a rule of that name (n914), every one of them, and where any is red names each
+red one and exits with the first red's code before any component's check. It then runs
+`make -C <prefix> check` for each printed
+component in turn, after each one `check-affected: ran <i>/<n> <name> in <seconds> s, exit
+<code>` on stderr, and exits with the first failure's code; `root` runs nothing here, since the
 root's Makefile runs its proofs. --why prints instead one line per component of
 components.tsv: `<name> changed`, `depends on <name>`, `root: <path>` or `unchanged`. A bad,
 missing or empty components.tsv, a bad or missing depends.tsv, or no base, is one line and exit
@@ -27,9 +31,11 @@ missing or empty components.tsv, a bad or missing depends.tsv, or no base, is on
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -307,6 +313,33 @@ OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY
              "GIT_COMMON_DIR", "GIT_NAMESPACE")
 
 
+VERSION_CHECK = "plugin-version-check"
+
+
+def has_target(folder, target):
+    """Whether `folder`'s Makefile holds a rule `target:` at a line's start (not `:=`); a
+    Makefile that cannot be read holds none. Read as text, so no process starts."""
+    try:
+        text = (Path(folder) / "Makefile").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    rule = re.compile(r"%s\s*:(?!=)" % re.escape(target))
+    return any(rule.match(line) for line in text.splitlines())
+
+
+def version_checks(root, selected):
+    """n914: `make -C <prefix> plugin-version-check` for each of `selected` that has the rule,
+    each run to its end; [(name, exit)] of the red ones, in order."""
+    reds = []
+    for name, prefix in selected:
+        folder = root / prefix
+        if has_target(folder, VERSION_CHECK):
+            code = subprocess.run(["make", "-C", str(folder), VERSION_CHECK]).returncode
+            if code != 0:
+                reds.append((name, code))
+    return reds
+
+
 def main(argv):
     for name in OVERRIDES:   # hq R18, R25: before any git call
         os.environ.pop(name, None)
@@ -343,11 +376,26 @@ def main(argv):
         if args.preflight:
             print("preflight: ok, %d components" % len(selected), flush=True)
     if args.run:
+        ran = [name for name, prefix in selected if has_target(root / prefix, VERSION_CHECK)]
+        reds = version_checks(root, selected)
+        for name, code in reds:
+            print("check-affected: %s's %s exited %d" % (name, VERSION_CHECK, code),
+                  file=sys.stderr)
+        if reds:
+            print("check-affected: %d of %d %ss red: %s; no component's check ran"
+                  % (len(reds), len(ran), VERSION_CHECK, ", ".join(n for n, _ in reds)),
+                  file=sys.stderr, flush=True)
+            return reds[0][1]
         for i, (name, prefix) in enumerate(selected, 1):
             # the gate reads the last of these lines when its wall cuts the job (p1b change 3)
             print("check-affected: run %d/%d %s" % (i, len(selected), name), file=sys.stderr,
                   flush=True)
+            began = time.monotonic()
             code = subprocess.run(["make", "-C", str(root / prefix), "check"]).returncode
+            # the check's record reads these lines for each component's seconds (row 236)
+            print("check-affected: ran %d/%d %s in %.1f s, exit %d"
+                  % (i, len(selected), name, time.monotonic() - began, code), file=sys.stderr,
+                  flush=True)
             if code != 0:
                 print("check-affected: %s's check exited %d" % (name, code), file=sys.stderr)
                 return code

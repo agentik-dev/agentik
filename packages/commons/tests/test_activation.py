@@ -533,5 +533,56 @@ class Activation(unittest.TestCase):
             self.assertEqual(expected, self.contents())
 
 
+class SameStore(unittest.TestCase):
+    """Review 1 of batch 0101-2, F2: one store by two spellings is one store, for `old_store_way`
+    and for activate-store's schema 3 words alike."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = Path(folder.name).resolve()
+        self.store = self.tmp / "state/agentik/state.db"
+        self.store.parent.mkdir(parents=True)
+        self.store.write_bytes(b"")
+        env = {"HOME": str(self.tmp / "home"), "AGENTIK_STATE_DB": str(self.store),
+               "PATH": os.environ["PATH"]}
+        patch = mock.patch.dict(os.environ, env, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def mine(self, path):
+        return "not the environment's store" not in activation.old_store_way(os.environ, path=path)
+
+    def test_another_case_on_a_volume_that_ignores_it(self):
+        other = Path(str(self.store).replace("/state/agentik/", "/STATE/Agentik/"))
+        if not other.exists():
+            self.skipTest("this volume tells case apart")
+        self.assertNotEqual(os.path.realpath(other), os.path.realpath(self.store))
+        self.assertTrue(activation.same_store(other, self.store))
+        self.assertTrue(self.mine(other))
+
+    def test_a_hard_link(self):
+        other = self.tmp / "elsewhere/other.db"
+        other.parent.mkdir()
+        os.link(self.store, other)
+        self.assertTrue(activation.same_store(other, self.store))
+        self.assertTrue(self.mine(other))
+        copy = self.tmp / "elsewhere/copy.db"
+        copy.write_bytes(self.store.read_bytes())
+        self.assertFalse(activation.same_store(copy, self.store))
+        self.assertFalse(self.mine(copy))
+
+    def test_neither_file_there(self):
+        self.store.unlink()
+        self.assertTrue(activation.same_store(self.store.parent / "../agentik/state.db", self.store))
+        link = self.tmp / "ln"
+        link.symlink_to(self.store.parent)
+        self.assertTrue(activation.same_store(link / "state.db", self.store))
+        self.assertFalse(activation.same_store(self.tmp / "other.db", self.store))
+        self.assertTrue(self.mine(link / "state.db"))
+        self.assertFalse(self.mine(self.tmp / "other.db"))
+        self.assertFalse(activation.same_store(self.store, self.store.with_name("state.db-wal")))
+
+
 if __name__ == "__main__":
     unittest.main()

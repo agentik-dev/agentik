@@ -35,7 +35,8 @@ OTHER = "/srv/example/tools/agentik-harness"
 EM_DASH = "\u2014"
 
 # What the harness's `sync` writes at the base (c937c107) into an absent `~/.augment/settings.json`
-# with LAUNCHER: produced once by a probe in a temporary home, pasted here (R7).
+# with LAUNCHER: produced once by a probe in a temporary home, pasted here (R7). The prompt's event
+# has Auggie's own name since.
 BASE_SYNC_TEXT = """{
   "hooks": {
     "SessionStart": [
@@ -49,12 +50,12 @@ BASE_SYNC_TEXT = """{
         ]
       }
     ],
-    "UserPromptSubmit": [
+    "PromptSubmit": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "/opt/example/bin/agentik-harness hook --host auggie UserPromptSubmit",
+            "command": "/opt/example/bin/agentik-harness hook --host auggie PromptSubmit",
             "timeout": 8000
           }
         ]
@@ -78,6 +79,18 @@ BASE_SYNC_TEXT = """{
           {
             "type": "command",
             "command": "/opt/example/bin/agentik-harness hook --host auggie PreToolUse",
+            "timeout": 8000
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/example/bin/agentik-harness hook --host auggie PostToolUse",
             "timeout": 8000
           }
         ]
@@ -118,7 +131,7 @@ class ValuesTest(unittest.TestCase):
         self.assertEqual(DRIVERS, ("claude", "auggie", "agy", "codex"))
         self.assertEqual(ROLES, ("driver", "worker", "service"))
         self.assertEqual(VARS, ("AGENTIK_DRIVER", "AGENTIK_SESSION_ID", "AGENTIK_ROLE"))
-        self.assertEqual(AUGGIE_EVENTS, ("SessionStart", "UserPromptSubmit", "Stop", "PreToolUse"))
+        self.assertEqual(AUGGIE_EVENTS, ("SessionStart", "PromptSubmit", "Stop", "PreToolUse", "PostToolUse"))
         self.assertEqual(Contract._fields, ("driver", "session_id", "role"))
         self.assertTrue(issubclass(ContractError, ValueError))
 
@@ -581,7 +594,7 @@ class CompileAuggieTest(unittest.TestCase):
         four = foreign("/x/agentik-harness hook --host auggie")
         six = foreign("/x/agentik-harness hook --host auggie Stop --extra")
         other_host = foreign("/x/agentik-harness hook --host claude Stop")
-        unknown_event = foreign("/x/agentik-harness hook --host auggie PostToolUse")
+        unknown_event = foreign("/x/agentik-harness hook --host auggie SessionEnd")
         lookalike = {"hooks": {"Stop": [{"hooks": [four, six, other_host, unknown_event]}]}}
         other_key = {"hooks": {"PostToolUse": [{"hooks": [owned(OTHER, "PreToolUse")]}]}}
         empty_group = {"hooks": {"Stop": [{"hooks": []}]}}
@@ -611,7 +624,7 @@ class CompileAuggieTest(unittest.TestCase):
                         self.assertEqual(value, kept[key])
                 for ev in AUGGIE_EVENTS:
                     group = {"hooks": [owned(LAUNCHER, ev)]}
-                    if ev == "PreToolUse":
+                    if ev in ("PreToolUse", "PostToolUse"):
                         group = {"matcher": ".*", "hooks": group["hooks"]}
                     want = list(kept.get(ev, [])) + [group]
                     self.assertEqual(hooks[ev], want)
@@ -620,12 +633,43 @@ class CompileAuggieTest(unittest.TestCase):
                         self.assertEqual(hooks[key], kept[key])
                 self.assertEqual(list(hooks)[:len(doc["hooks"])], list(doc["hooks"]))
 
+    def test_the_entry_under_the_old_prompt_event_goes(self):
+        """Auggie never runs `UserPromptSubmit`, which an older `sync` registered."""
+        old, new = "UserPromptSubmit", "PromptSubmit"
+        mine = owned("/old/agentik-harness", old)
+        lint, note = foreign("/opt/example/bin/lint-hook"), foreign("/opt/example/bin/note")
+        table = [
+            ("the older sync's own group", {old: [{"hooks": [mine]}]}, None, []),
+            ("the entry as a group's own command", {old: [mine]}, None, []),
+            ("the new command under the old key", {old: [{"hooks": [owned(OTHER, new)]}]}, None, []),
+            ("the old command under the new key", {new: [{"hooks": [mine]}]}, None, []),
+            ("under both keys", {old: [{"hooks": [mine]}], new: [{"hooks": [owned(OTHER, new)]}]},
+             None, []),
+            ("beside foreign entries, in order",
+             {old: [{"hooks": [lint]}, {"matcher": "m", "hooks": [note, mine, lint]}, "text"]},
+             [{"hooks": [lint]}, {"matcher": "m", "hooks": [note, lint]}, "text"], []),
+            ("foreign entries alone", {old: [{"hooks": [note]}, {"hooks": [lint]}]},
+             [{"hooks": [note]}, {"hooks": [lint]}], []),
+            ("foreign entries under the new name", {new: [{"hooks": [note]}, {"hooks": [lint, mine]}]},
+             None, [{"hooks": [note]}, {"hooks": [lint]}]),
+            ("an empty list that stood there", {old: []}, [], []),
+            ("an empty group that stood there", {old: [{"hooks": [mine]}, {"hooks": []}]},
+             [{"hooks": []}], []),
+        ]
+        for name, hooks, kept, before in table:
+            with self.subTest(name):
+                out = self.compile_checked({"hooks": dict(hooks, Stop=[{"hooks": [lint]}])})["hooks"]
+                self.assertEqual(out.get(old), kept)
+                self.assertEqual(old in out, kept is not None)
+                self.assertEqual(out[new], before + [{"hooks": [owned(LAUNCHER, new)]}])
+                self.assertEqual(out["Stop"][0], {"hooks": [lint]})
+
     def test_a_launcher_change_leaves_only_the_new_entries(self):
         first = self.compile_checked({"hooks": {"Stop": [{"hooks": [foreign("/opt/example/x")]}]}})
         second = self.compile_checked(first, OTHER)
         text = json.dumps(second)
         self.assertNotIn(LAUNCHER, text)
-        self.assertEqual(text.count(OTHER), 4)
+        self.assertEqual(text.count(OTHER), 5)
         self.assertEqual(second["hooks"]["Stop"][0], {"hooks": [foreign("/opt/example/x")]})
         self.assertEqual(second, compile_auggie_settings(
             {"hooks": {"Stop": [{"hooks": [foreign("/opt/example/x")]}]}}, OTHER))
@@ -682,15 +726,15 @@ class CompileAuggieTest(unittest.TestCase):
                 out = self.compile_checked(doc)
                 self.assertEqual(out["hooks"]["Stop"][0], {"hooks": [entry]})
             with self.subTest(name, placement="foreign event"):
-                doc = {"hooks": {"PostToolUse": [{"hooks": [entry]}]}}
+                doc = {"hooks": {"SessionEnd": [{"hooks": [entry]}]}}
                 out = self.compile_checked(doc)
-                self.assertEqual(out["hooks"]["PostToolUse"], [{"hooks": [entry]}])
+                self.assertEqual(out["hooks"]["SessionEnd"], [{"hooks": [entry]}])
             with self.subTest(name, placement="group command"):
                 doc = {"hooks": {"Stop": [{"command": cmd}],
-                                 "PostToolUse": [{"command": cmd}]}}
+                                 "SessionEnd": [{"command": cmd}]}}
                 out = self.compile_checked(doc)
                 self.assertEqual(out["hooks"]["Stop"][0], {"command": cmd})
-                self.assertEqual(out["hooks"]["PostToolUse"], [{"command": cmd}])
+                self.assertEqual(out["hooks"]["SessionEnd"], [{"command": cmd}])
 
     def test_status_line_case_variants_kept(self):
         table = [

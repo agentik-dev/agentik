@@ -1,5 +1,5 @@
-"""The PreToolUse hook's deadline on agy and Auggie: the denial at it and at an exception the guards
-raise, in each host's form, and the two processes' start (row s2-hook-timeout-fail-closed). The runner (`lib/agentik-harness`) calls
+"""The PreToolUse hook's deadline on agy and Auggie: the denial at it, at an exception the guards
+raise and at a payload they cannot read, in each host's form, and the two processes' start (row s2-hook-timeout-fail-closed). The runner (`lib/agentik-harness`) calls
 `main` before the CLI is imported, so the guard's own start is inside the deadline."""
 
 import json
@@ -13,6 +13,7 @@ from . import drivers, guardproc
 MARGIN = 0.5  # the hook's own deadline is this far inside the host's timeout
 _TOOL_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
 RAISED = "raised"  # why a call is denied, beside guardproc's two
+UNREAD = "unread"
 WHY = {
     guardproc.DEADLINE: (
         "agentik-harness: %(tool)s denied: the PreToolUse hook reached its deadline (%(limit)g s, "
@@ -26,6 +27,10 @@ WHY = {
     RAISED: (
         "agentik-harness: %(tool)s denied: the PreToolUse hook's guards raised an exception "
         "(%(error)s), and the call fails closed. Retry once; if it repeats, report this line."
+    ),
+    UNREAD: (
+        "agentik-harness: %(tool)s denied: the PreToolUse hook's payload %(what)s, so its guards "
+        "cannot judge the call, which fails closed. Retry once; if it repeats, report this line."
     ),
 }
 
@@ -47,7 +52,7 @@ def resolve_host(event, payload, env, host):
     """`host`, or for `auto` the one the payload's fields or the driver contract name, else agy."""
     if host != "auto":
         return host
-    if event == "UserPromptSubmit" or (
+    if event in drivers.AUGGIE_PROMPT_EVENTS or (
         isinstance(payload, dict)
         and ("tool_input" in payload or "hook_event_name" in payload)
         and "conversationId" not in payload

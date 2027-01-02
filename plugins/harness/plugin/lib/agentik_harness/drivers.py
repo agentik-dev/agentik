@@ -41,7 +41,10 @@ __all__ = [
 DRIVERS = ("claude", "auggie", "agy", "codex")
 ROLES = ("driver", "worker", "service")
 VARS = ("AGENTIK_DRIVER", "AGENTIK_SESSION_ID", "AGENTIK_ROLE")
-AUGGIE_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "PreToolUse")
+AUGGIE_EVENTS = ("SessionStart", "PromptSubmit", "Stop", "PreToolUse", "PostToolUse")
+# The prompt's event as Auggie runs it, and the name `sync` registered before, which Auggie never
+# runs: a settings file keeps that entry until its next `sync`, so the hook takes both as one event.
+AUGGIE_PROMPT_EVENTS = ("PromptSubmit", "UserPromptSubmit")
 
 Contract = namedtuple("Contract", ("driver", "session_id", "role"))
 
@@ -246,7 +249,7 @@ def _is_owned_command(command):
         len(tokens) == 5
         and _is_harness_path(tokens[0])
         and tokens[1:4] == ["hook", "--host", "auggie"]
-        and tokens[4] in AUGGIE_EVENTS
+        and tokens[4] in AUGGIE_EVENTS + AUGGIE_PROMPT_EVENTS
     )
 
 
@@ -294,7 +297,7 @@ def _harness_group(launcher, event):
             "timeout": PRE_TOOL_TIMEOUT_SEC * 1000 if event == "PreToolUse" else 8000,
         }
     ]
-    if event == "PreToolUse":
+    if event in ("PreToolUse", "PostToolUse"):
         return {"matcher": ".*", "hooks": hooks}
     return {"hooks": hooks}
 
@@ -329,7 +332,8 @@ def compile_auggie_settings(doc, launcher):
     """The user-level Auggie `settings.json` document `doc` (parsed; None for no file) with the
     harness's hooks: every entry the harness owns is removed, under any event key, and one group
     per event of `AUGGIE_EVENTS` is appended, in that order. Every foreign group, entry and key is
-    kept, equal and in order; `statusLine` goes only where it runs `agentik-harness`. A shape
+    kept, equal and in order; `statusLine` goes only where it runs `agentik-harness`, and the key
+    `UserPromptSubmit`, which Auggie never runs, where it held the harness's entry alone. A shape
     this cannot read raises ValueError, and nothing is discarded."""
     launcher = _check_launcher(launcher)
     if doc is None:
@@ -353,6 +357,9 @@ def compile_auggie_settings(doc, launcher):
     if "statusLine" in out and _is_owned_status_line(out["statusLine"]):
         del out["statusLine"]
     compiled = {event: _without_owned(groups) for event, groups in out.get("hooks", {}).items()}
+    old = AUGGIE_PROMPT_EVENTS[1]
+    if out.get("hooks", {}).get(old) and not compiled[old]:
+        del compiled[old]
     for event in AUGGIE_EVENTS:
         compiled.setdefault(event, []).append(_harness_group(launcher, event))
     out["hooks"] = compiled

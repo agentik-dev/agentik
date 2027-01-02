@@ -53,6 +53,17 @@ if an earlier launch used all 40. Automatic restarts and unattended work
 cannot renew that allowance. A configured `respawn.cap` or `--cap` always
 counts the chain's full 24-hour history. Use `--cap 0` for one start.
 
+`## Limits` is optional. Write `- none` or one line per limit.
+`- <restriction>; covers <scope>; by <author>, <date>[, <source>]; until <event>`
+Keep the line word for word until its event. Only the owner can set
+a standing limit. Use `standing` for an owner limit without a sourced
+event. When it ends, record in Handover
+`- limit ended: <restriction>; <evidence>`, which ends a limit only
+where no other limit shares its restriction; else name the one that ended:
+`- limit ended: <restriction>; covers <scope>; <evidence>`.
+A fenced example is no limit and no ending. Other work continues.
+Ending a limit grants no permission.
+
 Each start prompt ends with one text, `METER` in `codex_chain.py`, the same on
 the first start and every restart. It says that the charter leads and what to do
 when its next act cannot move, and it names two commands for the rest.
@@ -252,9 +263,35 @@ sandbox refuses the write, each says so and exits 2.
 Textual `agentik session status --host codex` and the configured footer count
 open file requests, including opened ones, plus waiting texts and reply notices.
 These counts never claim a message. With trusted hooks, Codex can receive
-messages and gate results on a prompt. An idle Codex session does not wake
-for new messages while `session.wake.codex` is off, as it ships. A missing
-registration cannot tell whether an unregistered terminal is running.
+messages and gate results on a prompt. An idle Codex session does not wake for
+new messages while `session.wake.codex` is off, as it ships. A wake is offered
+for one message, the oldest that has waited a minute and may wake the session.
+The turn it starts shows that message with the wake's prompt and marks it taken;
+any others stay in the inbox, and the next idle turn is woken for the next one.
+A text then leaves the inbox; a request stays listed as taken. Where the hook is
+cut before its output is out, the message waits again and the next prompt shows
+it, so a message may be shown twice. The prompt hook puts `agentik wake accepted`
+with the wake's own tag first beside the prompt, and the prompt asks for nothing
+without it. A hook that failed or is gone costs one short turn and no work, after
+a STOP too. No wake is then offered until a prompt you type has ended and its
+Stop hook has run, and the message waits. With `wake.codex` on, run no Claude
+session in the same checkout, since both may be woken for one message.
+
+An idle turn has two wakes at most and an hour four. The second comes a minute
+after the first was refused, or ten minutes after it was lost, with its message
+waiting again. However late a wake arrives, the trusted hooks accept one at most
+for each idle turn. A turn you interrupted is not woken from. A turn that ended
+in an error is, ten minutes later; a spent usage window holds wakes until its
+reset. Where the woken turn itself ended in an error, its message is given back,
+so work that turn had begun may be done again. A new thread opened in the same
+client gets no wake: its messages show at its next prompt. The thread before it
+gets none either, until the next prompt typed in it has ended; a side
+conversation counts as another thread. No wake is offered within five minutes of
+a key pressed, or where the terminal cannot be asked. The chain's `chain.log`
+says once for each idle turn why a waiting message gets no wake.
+
+A missing registration cannot tell whether an unregistered terminal
+is running.
 
 The `agentik session line show ID` receipt is optional for a reply. If the
 receipt cannot be written, the command still prints the pointer JSON on stdout,
@@ -301,6 +338,10 @@ Progress is a changed Next act that is ready, or a commit by `agentik session ch
 among them, there are at most four wakes an hour. Otherwise an attended session has at most four
 wakes an hour for lines and results, and an unattended chain has no such bound. Turning
 `wake.codex` off stops every wake at once.
+These two cases follow the rules above for a message: the turn does nothing without the accepted
+line beside its prompt, a refused or lost wake may have a second offer, and no wake goes to a
+thread you have left. Ready work has no second offer for one idle turn, and a wake for it that was
+refused or never queued counts toward neither the two nor the eight.
 
 ## Owner setup and unattended readiness
 

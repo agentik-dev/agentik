@@ -57,7 +57,7 @@ READS = [
 
 SUMMARIES = {
     "defaults.host": "Default host for agentik harness session (auto, agy, claude, or auggie).",
-    "context.auggie_ceiling_tokens": "Positive token limit for Auggie. Auto follows the model window with a 140000 fallback.",
+    "context.auggie_ceiling_tokens": "Positive token limit for Auggie. Auto follows the window that the session log states, else the model's, with a 140000 fallback.",
     "context.ceiling_tokens": "The token ceiling on Antigravity 1M context windows before clean charter respawn.",
     "alignment.max_parallel_workers": "Default maximum active builder subagents per sitting.",
     "alignment.cutoff_severity": "Lowest severity built in active runs before deferring to NICE_TO_HAVE.md.",

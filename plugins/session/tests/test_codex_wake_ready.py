@@ -160,9 +160,11 @@ def test_one_offer_for_each_idle_turn(sup):
 
 
 def test_a_failed_send_is_not_sent_again(sup):
-    sup.fx.ok = False
-    assert "not delivered" in sup.poll(at=sup.t0 + 30 * MIN)
-    sup.fx.ok = True
+    # Main's queue says whether codex took it (merge brief 2, item 1).
+    sup.fx.out = (codex_chain.NOT_QUEUED, None)
+    assert "not queued" in sup.poll(at=sup.t0 + 30 * MIN)
+    assert json.loads((sup.home / codex_work.COUNT).read_text())["wakes"] == 0   # no wake
+    sup.fx.out = ("queued", "q-1")
     assert sup.poll(at=sup.t0 + 90 * MIN) is None and len(sup.fx.queued) == 1
 
 
@@ -176,7 +178,7 @@ def test_a_refused_turn_does_not_reset_the_idle_clock(sup, tmp_path):
                for e in (task_started(t + 20 * MIN), task_complete(t + 20 * MIN))]
     p.write_text("".join(json.dumps(e) + "\n" for e in events))
     sup.record = codex_record.Reader(p)
-    sup.record.skip = {"turn-9"}
+    sup.record.skip = lambda: {"turn-9"}          # main's reader asks the supervisor
     sup.record.read()
     sup.record.limits = None
     assert sup.poll(at=t + 29 * MIN) is None and sup.poll(at=t + 31 * MIN)
@@ -476,14 +478,14 @@ def test_only_accepted_wakes_count_toward_the_two(sup):
 
 
 def test_a_wake_that_a_failed_hook_let_through_counts(sup):
+    """Main's rule: after a failed hook no offer follows until the owner types, so one such wake
+    is seen, and counts as accepted."""
     at = sup.t0 + 30 * MIN
-    for n in range(2):
-        assert sup.poll(at=at)
-        sup.record.wakes_seen.add(sup.sent()["digest"])
-        assert "a hook failed" in sup.poll(at=at + 2)
-        sup.end(at + 4)
-        at += HALF
-    assert "until the owner types" in sup.poll(at=at) and len(sup.fx.queued) == 2
+    assert sup.poll(at=at)
+    sup.record.end("w-1", wake=sup.sent()["digest"], at=at + 1)
+    assert "a hook failed" in sup.poll(at=at + 2)
+    assert json.loads((sup.home / codex_work.COUNT).read_text())["out"]["started"] is True
+    assert sup.poll(at=at + HALF) is None and len(sup.fx.queued) == 1
 
 
 @pytest.mark.parametrize("how", ["torn", "wrong", "a folder", "unwritable"])
@@ -510,7 +512,8 @@ def test_a_count_that_cannot_be_kept_is_no_wake(sup, two, monkeypatch, how):
 
 def test_the_count_is_on_disk_before_the_send(sup):
     seen = []
-    sup.fx.queue = lambda *a: seen.append(json.loads((sup.home / codex_work.COUNT).read_text())) or True
+    sup.fx.queue = lambda *a: seen.append(json.loads((sup.home / codex_work.COUNT).read_text())) \
+        or ("queued", "q-1")
     assert sup.poll(at=sup.t0 + 30 * MIN)
     assert seen[0]["wakes"] == 1 and seen[0]["out"]["turn"] == "turn-1"
 

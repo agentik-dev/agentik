@@ -181,8 +181,10 @@ DAMAGES = ("no runner", "no lib", "a directory at the runner", "an unreadable ru
 
 
 @pytest.mark.parametrize("how", DAMAGES)
-def test_a_damaged_plugin_never_blocks_a_hook(box, how):
-    """Python's "can't open file" exits 2, a block from PreToolUse, on every tool call."""
+def test_a_damaged_plugin_denies_a_guarded_call_and_says_so(box, how):
+    """Python's "can't open file" exits 2, a block from PreToolUse, on every tool call. The
+    launcher answers before that: a guarded tool's call alone is denied, at exit 0, and no other
+    event has an exit of its own (row s2-spawn-payload-fail-closed R4)."""
     _damage(box, how)
     for event in EVENTS:
         r = box.tool("hook", event, stdin=json.dumps(box.payload(event)))
@@ -190,6 +192,10 @@ def test_a_damaged_plugin_never_blocks_a_hook(box, how):
         if event == "SessionStart":
             said = "no names" if how == "no lib" else "no runner"
             assert said in json.loads(r.stdout)["systemMessage"]
+        elif event == "PreToolUse":
+            assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+            passed = box.hook(event, tool_name="Read", tool_input={"file_path": "x"})
+            assert (passed.returncode, passed.stdout, passed.stderr) == (0, "", "")
         else:
             assert r.stdout == "", event
         s = box.hook(event)
@@ -537,7 +543,8 @@ def _modules():
         "instructions", "ledger",
         "measure",
         "meter", "mod", "models", "unattended", "policystore", "resolver", "rules", "sessionconfig", "state", "tiers",
-        "fill", "lines", "line_inbox", "waiter", "codex_record", "codex_wake", "headroom", "recovery", "store")}
+        "fill", "lines", "line_inbox", "waiter", "codex_record", "codex_wake", "headroom", "recovery",
+        "store", "shown")}
 
 
 def _state_env(d):
@@ -728,6 +735,8 @@ READERS = {
     ("waiter", "_wakes"): ("w.json", {"session": "s", "at": [1.0], "ids": ["0123456789ab"]},
                            lambda m, d: m["waiter"]._wakes(d, *_waited(m, d, "wakes/s.json"))),
     ("waiter", "_held"): ("w.json", {"session": "s", "pid": 1}, lambda m, d: _holder(m, d)),
+    ("shown", "_doc"): ("showing/0123456789ab.json", {"folder": "taken", "at": 1.0, "pid": None},
+                        lambda m, d: m["shown"].read(d, "0123456789ab").folder),
 }
 # What reads JSON that is not this tool's state between versions, or reads it by name in a verb
 # the test above drives: a stdin, a transcript, Claude Code's files, this package's manifest.
@@ -757,7 +766,9 @@ NOT_STATE = {("codex_ready", "configured"), ("codex_ready", "policy_active"),
              ("pretool", "declared_wall"),          # s2-hook-timeout: this plugin's hooks.json, no state
              ("guardproc", "_read_note"),           # s2-hook-timeout: its own child's note, no state
              ("hooks", "_burst_stop"),              # sw11a n630: the harness's transcript lines, no state
-             ("cli", "_line_wait")}                 # lr5 A2: a hook's payload on stdin, no state
+             ("limit_warnings", "_answer"),        # build order output, no state file
+             ("cli", "_line_wait"),                 # lr5 A2: a hook's payload on stdin, no state
+             ("land", "screen_require")}            # rows 236 and 260: the settle child's answer, no state
 
 
 def test_the_table_names_every_reader():

@@ -1,7 +1,7 @@
 """The sitting's charter: open one, check its shape, close it, show it (overhaul-r1 D10).
 
-The port of the `charter-close` shape check (overhaul-r1 D10). The charter has seven
-parts and nothing else, the seventh optional:
+The port of the `charter-close` shape check (overhaul-r1 D10). The charter has eight
+parts, the last two optional:
   1. the title line        # Sitting <date>-<n>: <repo>, <component>
   2. the table             goal, budget, pin, window, agents
   3. ## Done-ness
@@ -10,6 +10,7 @@ parts and nothing else, the seventh optional:
   6. ## Next act
   7. ## Waits on the owner (in2; optional, anywhere among the ## parts; `open` writes it
                             directly before While waiting)
+  8. ## Limits            (optional, before Waits on the owner in new charters)
 Waits on the owner's lines are `- hand: <what>; `<command>`` (the line ends in one code
 span holding no backtick, `; ` before it) or `- none` alone; `check` and `close` warn on any
 other shape, never refuse. `show` reads a repo's newest charter and changes nothing.
@@ -30,6 +31,7 @@ import os
 import re
 import stat
 import time
+from datetime import date
 from pathlib import Path
 
 from . import rules
@@ -67,6 +69,9 @@ RED = "WAITING while ready"
 STALLED_RED = "STALLED without its parts"
 REDS = (RED, STALLED_RED)
 # Packet in2: the seventh part, optional, and its one line shape besides `- none`.
+LIMITS = "## Limits"
+# A heading that ends a section: level one or two, as the Next act reads it.
+_HEADING = re.compile(r"^ {0,3}#{1,2}(?:[ \t]|$)")
 WAITS = "## Waits on the owner"
 HAND = "- hand: "
 HAND_SHAPE = "'- hand: <what>; `<command>`'"
@@ -147,6 +152,84 @@ def waits_parts(raw: bytes) -> list[list[tuple[int, str]]]:
         elif cur is not None and line.strip():
             cur.append((i + 1, line.rstrip()))
     return parts
+
+
+def _sections(raw: bytes, heading: str) -> list[list[tuple[int, str]]]:
+    """Nonblank lines with original spacing and their line numbers, including duplicate
+    sections. A fenced example is no heading and no line: the lines that continuity's reader
+    hides from the Next act (its fences and checklists) are skipped, and a section ends at a
+    heading of level one or two, as the Next act's does."""
+    from agentik_core import continuity
+    text = raw.decode("utf-8", "replace")
+    hidden: set = set()
+    for _ in continuity._items(text, hidden):
+        pass
+    parts: list = []
+    cur = None
+    for i, line in enumerate(text.splitlines(), 1):
+        if i in hidden:
+            continue
+        if _HEADING.match(line):
+            cur = [] if line.rstrip() == heading else None
+            if cur is not None:
+                parts.append(cur)
+        elif cur is not None and line.strip():
+            cur.append((i, line))
+    return parts
+
+
+def limits(raw: bytes):
+    """Row 263: each limit line with its line number, `- none` left out; None with no part."""
+    parts = _sections(raw, LIMITS)
+    return [(n, line) for part in parts for n, line in part if line.rstrip() != NONE] if parts else None
+
+
+def limit_fields(line: str):
+    """Return the restriction and scope of a valid limit, or raise a shape error."""
+    fields = line.split(";")
+    if len(fields) != 4:
+        raise ValueError("expected four fields")
+    values = []
+    for field, prefix in zip(fields, ("- ", "covers ", "by ", "until ")):
+        field = field.strip()
+        if not field.startswith(prefix) or not field[len(prefix):].strip():
+            raise ValueError(f"expected a value after '{prefix.strip()}'")
+        values.append(field[len(prefix):].strip())
+    what, scope, author, event = values
+    if scope.casefold() == "session":
+        raise ValueError("name the affected work instead of the session")
+    by = [v.strip() for v in author.split(",", 2)]
+    if len(by) < 2 or not all(by) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", by[1]):
+        raise ValueError("expected an author, date and optional source")
+    try:
+        date.fromisoformat(by[1])
+    except ValueError:
+        raise ValueError("invalid date") from None
+    owner = by[0] in ("owner", "the owner")
+    if event == "standing" and not owner:
+        raise ValueError("only the owner can set a standing limit")
+    if owner and event != "standing" and len(by) < 3:
+        raise ValueError("cite the owner's source for this event or keep the limit standing")
+    return what, scope
+
+
+def limit_shape(raw: bytes) -> list[str]:
+    """Row 263 L3.1: the Limits part's shape, whatever priority and pacing say."""
+    parts = _sections(raw, LIMITS)
+    out = ["Limits has more than one section"] if len(parts) > 1 else []
+    for part in parts:
+        if not part:
+            out.append("Limits is empty. Write '- none' or list the limits.")
+        for n, line in part:
+            if line.rstrip() == NONE:
+                if len(part) > 1:
+                    out.append(f"Limits line {n} has '- none' beside another line")
+                continue
+            try:
+                limit_fields(line)
+            except ValueError as exc:
+                out.append(f"Limits line {n} is malformed ({exc})")
+    return out
 
 
 def waits(raw: bytes) -> list[tuple[int, str]] | None:
@@ -257,7 +340,7 @@ def _next_act_lines(text: str):
         if line.rstrip() == NEXT_ACT:
             break
     for line in lines:
-        if re.match(r"^ {0,3}#{1,2}(?:[ \t]|$)", line):
+        if _HEADING.match(line):
             break
         yield line
 
@@ -321,6 +404,7 @@ def warnings(raw: bytes, session: dict) -> list[str]:
     n = waiting(line) if pacing["enabled"] else None
     lines = while_waiting(raw)
     out.extend(_while_waiting_shape(lines, text))
+    out.extend(limit_shape(raw))
     out.extend(_waits_shape(waits_parts(raw), text))    # in2 R4: whatever pacing says
     if n:
         # FW1a: <what> up to its first `;`, since WAITING_LINE's `\S` lets it take one, and
@@ -534,6 +618,9 @@ def open(dir, goal: str, section: dict, head: str | None,
         "## Handover",
         *([rules.SEED] if rules.parts(section)[0]["enabled"] else []),
         "",
+        LIMITS,
+        NONE,
+        "",
         WAITS,                                   # in2 R3: directly before While waiting
         NONE,
         "",
@@ -554,7 +641,7 @@ def open(dir, goal: str, section: dict, head: str | None,
 
 SCHEMA = "agentik.charter/1"
 NAME = re.compile(r"^(\d{4}-\d{2}-\d{2})-(\d+)(?:-[A-Za-z0-9._-]+)?\.md$")
-SHOW_PARTS = ("title", "table", "Done-ness", "Handover", "Waits on the owner",
+SHOW_PARTS = ("title", "table", "Done-ness", "Handover", "Limits", "Waits on the owner",
               "While waiting", "Next act")
 NO_DIR, NO_CHARTER, UNREADABLE = "not a directory", "no charter", "unreadable"
 # Review 1's F1: the most `show` reads of one charter, 16 times the ceiling, so a charter
@@ -625,6 +712,7 @@ def read(repo, path, *, strict_utf8=False, action_only=False) -> dict:
     present.update((p, f"## {p}" in heads) for p in SHOW_PARTS[2:])
     m = NAME.match(path.name)
     part = waits(raw)
+    restricted = limits(raw)
     from agentik_core import continuity
     prose = continuity.prose(text)
     # Display keeps the opening marker. Preview needs an instruction to follow.
@@ -635,6 +723,8 @@ def read(repo, path, *, strict_utf8=False, action_only=False) -> dict:
         "mtime": mtime, "closed": any(l.startswith(EXIT_MARK) for l in lines),
         "title": title, "parts": [p for p in SHOW_PARTS if present[p]],
         "refusals": check_text(raw), "next_act": action,
+        "limits": None if restricted is None else [
+            {"line": n, "text": line} for n, line in restricted],
         "waits": None if part is None else [
             {"line": n, "what": hand[0] if hand else line, "command": hand[1] if hand else None}
             for n, line in part if line != NONE for hand in (hand_line(line),)],
@@ -688,6 +778,7 @@ def show_text(doc: dict) -> str:
         out = [f"== {os.path.basename(r['repo'])}  {r['name']}  {count}"
                + ("  closed" if r["closed"] else ""),
                f"next  {r['next_act'] if r['next_act'] is not None else '(none)'}"]
+        out += [f"limit  {x['text']}" for x in r.get("limits") or ()]
         out += [f"hand  {x['what']}; `{x['command']}`" if x["command"] is not None
                 else f"hand  {x['what']}  (no command)" for x in w or ()]
         out += [f"form  {x}" for x in r["refusals"]]

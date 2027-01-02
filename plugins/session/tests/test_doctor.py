@@ -78,6 +78,9 @@ def machine(tmp_path, monkeypatch):
         "PostToolBatch": [], "UserPromptSubmit": [], "Stop": WAITER, "StopFailure": [], "SessionEnd": [],
         "PreCompact": [], "PostModelSwitch": [], "InstructionsLoaded": [],   # wfg R7; g1 R1
         "SubagentStop": [], "SubagentStart": []}}))                             # h4 R1; hw2 H3
+    (install / "bin").mkdir()
+    for name in ("hooks/run", "bin/agentik-session"):       # what the hooks run: it starts
+        _exe(install / name, "exit 0\n")
     plugins = [
         {"id": "session@agentik", "version": "2.0.0", "enabled": True,
          "installPath": str(install)},
@@ -410,11 +413,15 @@ def test_plugin_is_self_contained():
         assert not [o for o in said if o in text], f
 
 
-def test_shim_is_silent_without_the_tool(tmp_path):
+def test_shim_without_the_tool_speaks_at_session_start_alone(tmp_path):
+    """Row s2-spawn-payload-fail-closed R4; its PreToolUse is in test_s2_guards_fail_closed.py."""
     import subprocess
-    r = subprocess.run([str(PLUGIN / "hooks/run"), "SessionStart"], input="{}",
-                       capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"})
-    assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
+    for event in ("SessionStart", "PostToolUse", "Stop"):
+        r = subprocess.run([str(PLUGIN / "hooks/run"), event], input="{}",
+                           capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"})
+        assert (r.returncode, r.stderr) == (0, "")
+        assert r.stdout == "" if event != "SessionStart" else (
+            "the guards are not running" in json.loads(r.stdout)["systemMessage"])
 
 
 def test_s19_shim_never_blocks_stop(tmp_path):

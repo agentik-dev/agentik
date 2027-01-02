@@ -44,7 +44,8 @@ with open(log, "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "launch": os.environ.get("AGENTIK_LAUNCH_ID"),
                          "terminal": os.fstat(0).st_ino, "sup": os.environ.get("AGENTIK_SUPERVISOR_PID"),
                          "wrapper": os.environ.get("AGENTIK_INTERACTIVE_WRAPPER"),
-                         "mode": os.environ.get("AGENTIK_SESSION_MODE")}) + "\n")
+                         "mode": os.environ.get("AGENTIK_SESSION_MODE"),
+                         "start": os.environ.get("AGENTIK_START_PROMPT")}) + "\n")
 base = os.path.join(os.environ["XDG_STATE_HOME"], "agentik-harness")
 cid = step.get("cid")
 if cid and step.get("bind", True):
@@ -837,6 +838,73 @@ signal.pause()
         s2 = self.sup(["-r", "conv-m1"])
         self.assertEqual(s2.run(), 0)
         self.assertEqual(self.calls()[-1]["argv"], ["-r", "conv-m1"])
+
+    def test_start_prompt_goes_only_where_nothing_else_starts_the_work(self):
+        """What agentik session run puts in the environment, and agy's own arguments beside it."""
+        text = "Read the newest charter."
+        sent = ["-i", text]
+        cases = [
+            ([], [], sent),
+            (["--model", "pro"], [], ["--model", "pro"] + sent),
+            ([], ["--effort", "high", "--sandbox"], ["--effort", "high", "--sandbox"] + sent),
+            ([], ["--mode", "plan", "--"], ["--mode", "plan"] + sent),
+            (["-i", "mine"], [], ["-i", "mine"]),
+            (["-i", ""], [], []),
+            ([], ["mine"], ["mine"]),
+            ([], ["--", "--mine"], ["--", "--mine"]),
+        ]
+        cases += [([], own, own) for own in (
+            ["-i", "mine"], ["--prompt-interactive=mine"], ["-p", "mine"], ["--print=mine"],
+            ["--prompt", "mine"], ["-r", "conv-a"], ["--resume=conv-a"], ["--conversation", "conv-a"],
+            ["--conversation-id", "conv-a"], ["--session-id", "conv-a"], ["-c"], ["--continue"],
+            ["-rconv-a"], ["--help"])]
+        for options, own, want in cases:
+            with self.subTest(options=options, own=own):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                self.set_plan([{"cid": "conv-a"}])
+                os.environ["AGENTIK_START_PROMPT"] = text
+                rc, out, err = self.run_cli("session", "--agy", self.agy, "--auto-rotate", *options, "--", *own)
+                self.assertEqual(rc, 0, out + err)
+                call = self.calls()[0]
+                self.assertEqual(call["argv"], want)
+                self.assertIsNone(call["start"])
+
+    def test_arguments_that_name_no_work(self):
+        """The same lines as in Session's test_run_harness.py, whose dry run says what goes."""
+        named = (
+            ["mine"], ["--", "mine"], ["--model", "m", "mine"], ["-i", "mine"],
+            ["--prompt-interactive=mine"], ["-p", "mine"], ["--print=mine"], ["--prompt", "mine"],
+            ["-r", "id"], ["--resume=id"], ["--conversation", "id"], ["--conversation-id", "id"],
+            ["--session-id", "id"], ["-c"], ["--continue"], ["-rid"], ["--help"])
+        none = ([], ["--model", "m"], ["--model=m", "--debug"], ["--add-dir", "/w"], ["--debug", "--"])
+        for host in ("agy", "auggie"):
+            for words in named + none:
+                with self.subTest(host=host, words=words):
+                    self.assertEqual(session_loop._names_no_work(words, host), words in none)
+        # Auggie's `--session LOG` opens a conversation; agy has no such option.
+        for words in (["--session=/log"], ["--model", "m", "--session=/log"], ["--session", "/log"]):
+            with self.subTest(words=words):
+                self.assertFalse(session_loop._names_no_work(words, "auggie"))
+        self.assertTrue(session_loop._names_no_work(["--session=/log"], "agy"))
+        self.assertFalse(session_loop._names_no_work(["--session", "/log"], "agy"))
+        for host in ("agy", "auggie"):
+            self.assertTrue(session_loop._names_no_work(["--model", "--session=/log"], host))
+
+    def test_start_prompt_is_sent_once_over_a_handover_and_not_headless(self):
+        self.set_plan([{"cid": "conv-a", "successor": "conv-b"}, {"cid": "conv-b"}])
+        os.environ["AGENTIK_START_PROMPT"] = "Read the newest charter."
+        rc, out, err = self.run_cli("session", "--agy", self.agy, "--auto-rotate", "--model", "pro")
+        self.assertEqual(rc, 0, out + err)
+        first, second = self.calls()
+        self.assertEqual(first["argv"], ["--model", "pro", "-i", "Read the newest charter."])
+        self.assertEqual(second["argv"], ["--model", "pro", "-r", "conv-b"])
+        self.assertEqual([first["start"], second["start"]], [None, None])
+        os.remove(self.log)
+        self.set_plan([{"cid": "conv-a"}])
+        rc, out, err = self.run_cli("session", "--agy", self.agy, "--headless", "--", "--sandbox")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.calls()[0]["argv"], ["--sandbox"])
 
     def test_host_resolution_defaults_host_env_flag_and_dispatch(self):
         stubs = os.path.join(self.tmp, "host-stubs")

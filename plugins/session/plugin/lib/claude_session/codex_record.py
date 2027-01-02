@@ -301,7 +301,7 @@ def _holds(item, tag: str) -> bool:
 
 def tagged(path, tag: str, limit: int = 8 << 20) -> bool | None:
     """Whether the record is the one a start whose prompt held `tag` made (review 2, F2):
-    True where its first `user_message` event (or a user `response_item` before it) holds the
+    True where its first user message event (or a user `response_item` before it) holds the
     tag, False where that first event does not, None while none is written yet or the
     record cannot be read. The tag is random per chain, so no other Codex holds it."""
     try:
@@ -322,9 +322,21 @@ def tagged(path, tag: str, limit: int = 8 << 20) -> bool | None:
             continue
         if d.get("type") == "response_item" and _holds(p, tag):
             return True
-        if d.get("type") == "event_msg" and p.get("type") == "user_message":
-            return isinstance(p.get("message"), str) and tag in p["message"]
+        if d.get("type") == "event_msg" and (texts := said(p)) is not None:
+            return any(tag in t for t in texts)
     return None
+
+
+def said(p: dict) -> list | None:
+    """The texts of the user message an `event_msg` payload holds, None where it holds none:
+    `user_message`, or the `item_completed` of a `UserMessage` that Codex 0.180 writes instead."""
+    if p.get("type") == "user_message":
+        return [p["message"]] if isinstance(p.get("message"), str) else []
+    item = p.get("item") if p.get("type") == "item_completed" else None
+    if not isinstance(item, dict) or item.get("type") != "UserMessage":
+        return None
+    parts = item.get("content") if isinstance(item.get("content"), list) else []
+    return [c["text"] for c in parts if isinstance(c, dict) and isinstance(c.get("text"), str)]
 
 
 def by_thread(root: Path, thread: str) -> Path | None:
@@ -376,11 +388,16 @@ class Reader:
         self.limits: dict | None = None      # the last rate_limits seen
         self.last_at: float | None = None    # the newest line's record time (C1)
         self.last_digits = 0
-        # design/71 section 6: the turns a refused wake began are left out of the ended turns,
-        # so they never reset the idle clock; the IDs of those counted are kept, the newest last.
-        self.skip: set = set()
-        self.ended_ids: list = []
-        self.wakes_seen: set = set()         # the tags of wakes seen as prompts in the record
+        # design/71 section 6: asked at each read for the turns refused wakes began, which count
+        # as no ended turn. A hook writes its refusal before Codex ends the turn in the record, so
+        # it is asked after the record's bytes are read and before the ends in them are counted.
+        self.skip = set
+        # Of each ended turn: {"turn": its ID, "at", "how": clean, error or interrupted, "wake":
+        # the tag of the wake that began it, or None}.
+        self.last: dict | None = None        # the last that ended
+        self.asked: dict | None = None       # the last that ended and held a prompt
+        self.woke: list = []                 # each that a wake began, the newest last
+        self._first: str | None = None       # the open turn's first prompt, None for none yet
 
     def read(self) -> "Reader":
         """Read the lines added since the last call. Raises Unread."""
@@ -416,7 +433,8 @@ class Reader:
         self.partial = end + 1 < len(data)
         if end < 0:
             return self
-        for i, raw in enumerate(data[:end].split(b"\n")):
+        self._skipped = self.skip()
+        for raw in data[:end].split(b"\n"):
             if not raw.strip():
                 continue
             try:
@@ -444,24 +462,17 @@ class Reader:
             return
         k = p.get("type")
         if k in TURN_START:
+            if self.turn_open:
+                self._first = None      # the turn before it has no end in the record
             self.turn_open = True
             if _int(p.get("model_context_window")):
                 self.window = p["model_context_window"]
         elif k in TURN_END:
             self.turn_open = False
-            tid = p.get("turn_id")
-            if isinstance(tid, str) and tid in self.skip:
-                return
-            self.turns_ended += 1
-            self.ended_at = _epoch(d.get("timestamp")) or time.time()
-            if isinstance(tid, str):
-                self.ended_ids = (self.ended_ids + [tid])[-64:]
-        elif k == "user_message" and isinstance(p.get("message"), str):
-            from . import codex_wake
-            text = p["message"]
-            # A wake is one whole, as the prompt hook knows it: an edited copy is the owner's.
-            if codex_wake.WAKE.match(text) and (m := codex_wake.TAG.search(text)):
-                self.wakes_seen.add(m[1])
+            self._end(k, p, d)
+        elif (texts := said(p)) is not None:
+            if self._first is None:
+                self._first = texts[0] if len(texts) == 1 else ""
         elif k == "token_count":
             info = p.get("info")
             if isinstance(info, dict):
@@ -472,6 +483,24 @@ class Reader:
                     self.window = info["model_context_window"]
             if isinstance(p.get("rate_limits"), dict):
                 self.limits = p["rate_limits"]
+
+    def _end(self, kind: str, p: dict, d: dict) -> None:
+        first, self._first = self._first, None
+        tid = p.get("turn_id") if isinstance(p.get("turn_id"), str) else None
+        if tid is not None and tid in self._skipped:
+            return
+        self.turns_ended += 1
+        self.ended_at = _epoch(d.get("timestamp")) or time.time()
+        from . import codex_wake
+        # A wake is one whole, as the prompt hook knows it: an edited copy is the owner's.
+        wake = codex_wake.TAG.search(first) if first and codex_wake.WAKE.match(first) else None
+        self.last = {"turn": tid, "at": self.ended_at, "wake": wake and wake[1],
+                     "how": "interrupted" if kind == "turn_aborted" else
+                            "error" if p.get("error") is not None else "clean"}
+        if first is not None:
+            self.asked = self.last
+        if wake:
+            self.woke.append(self.last)
 
     def pct(self) -> float | None:
         if self.context is None or not self.window:
@@ -545,8 +574,9 @@ def clean(s, limit: int = 60) -> str:
 def project(cwd) -> str:
     """The folder's repository name: its Git top's base name, else the folder's own."""
     try:
-        p = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
-                           capture_output=True, text=True, timeout=5)
+        from agentik_core import gitguard   # D1: git refuses a planted folder (way W1)
+        p = subprocess.run(gitguard.git_argv(str(cwd), ["rev-parse", "--show-toplevel"]),
+                           env=gitguard.git_env(), capture_output=True, text=True, timeout=5)
         top = p.stdout.strip() if p.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         top = ""

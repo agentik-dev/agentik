@@ -520,11 +520,84 @@ class SwarmWaveGuardTest(HookHandoverBase):
         for action in ("post", "kill", "status", ""):
             with self.subTest(action=action):
                 self.assertEqual(self.swarm(action, "w"), {"decision": "allow"})
-        for cid in (None, "", "../escape"):
-            with self.subTest(cid=cid):
-                self.assertEqual(self.swarm("add", "w", cid=cid), {"decision": "allow"})
-        call = {"cwd": self.repo, "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w"}}}
-        self.assertEqual(handle_hook_event("PreToolUse", call, host="agy"), {"decision": "allow"})
+
+    def test_add_needs_a_conversation_even_with_the_threshold_override(self):
+        self.seed(tokens=0)
+        for override in ("0", "1"):
+            with mock.patch.dict(os.environ, AGENTIK_ALLOW_SWARM_WAVE=override,
+                                 ANTIGRAVITY_CONVERSATION_ID=CID):
+                for cid in (None, "", "../escape", False, 42):
+                    with self.subTest(cid=cid, override=override):
+                        self.assertEqual(self.swarm("add", "w", cid=cid)["decision"], "deny")
+                call = {"cwd": self.repo, "toolCall": {"name": "swarm", "args": {"action": "add"}}}
+                self.assertEqual(handle_hook_event("PreToolUse", call, host="agy")["decision"], "deny")
+
+    def test_no_estimate_denies_only_add_and_leaves_the_meter_untouched(self):
+        folder = session_dir(CID)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "meter.json")
+        for raw in (None, b"private-value", b"[]", b"{}", b'{"estimated_tokens": null}',
+                    b'{"estimated_tokens": true}', b'{"estimated_tokens": "private-value"}',
+                    b'{"estimated_tokens": -1}', b'{"estimated_tokens": NaN}',
+                    b'{"estimated_tokens": 1e309}'):
+            with self.subTest(raw=raw):
+                if raw is not None:
+                    with open(path, "wb") as fh:
+                        fh.write(raw)
+                for action in ("add", "Add"):
+                    reply = self.swarm(action, "w")
+                    self.assertEqual(reply["decision"], "deny")
+                    self.assertIn("meter", reply["reason"])
+                    self.assertNotIn("private-value", reply["reason"])
+                self.assertEqual(self.swarm("status", "w"), {"decision": "allow"})
+                if raw is None:
+                    self.assertFalse(os.path.exists(path))
+                else:
+                    with open(path, "rb") as fh:
+                        self.assertEqual(fh.read(), raw)
+        with mock.patch.dict(os.environ, AGENTIK_ALLOW_SWARM_WAVE="1"):
+            self.assertEqual(self.swarm("add", "w")["decision"], "deny")
+        self.assertEqual(self.swarm("kill", "w"), {"decision": "allow"})
+
+    def test_measured_zero_and_case_variants_use_the_same_roster_and_limits(self):
+        self.seed(tokens=0)
+        self.assertEqual(self.swarm("Add", "w"), {"decision": "allow"})
+        self.assertEqual(read_meter(CID)["swarm_worker_names"], ["w"])
+        self.seed(tokens=245000)
+        self.assertEqual(self.swarm("ADD", "helper"), {"decision": "allow"})
+        self.seed(tokens=450000)
+        self.assertEqual(self.swarm("Add", "held")["decision"], "deny")
+        self.assertEqual(read_meter(CID)["swarm_worker_names"], ["w", "helper"])
+        self.assertEqual(self.swarm("kill", "w"), {"decision": "allow"})
+        self.assertEqual(self.swarm("kill", "helper"), {"decision": "allow"})
+        self.seed(tokens=245000)
+        self.assertEqual(self.swarm("Add", "held")["decision"], "deny")
+
+    def test_a_cased_kill_leaves_the_roster_as_a_cased_add_enters_it(self):
+        # review 1 F1: `ADD` then `Kill` leaves no roster, and Stop hands over at RESPAWN.
+        self.seed(tokens=100000)
+        self.assertEqual(self.swarm("ADD", "w"), {"decision": "allow"})
+        self.assertEqual(self.swarm("Kill", "w"), {"decision": "allow"})
+        meter = read_meter(CID)
+        self.assertEqual(meter["swarm_worker_names"], [])
+        self.assertFalse(meter["swarm_active"])
+        self.seed(tokens=330000)
+        self.assertEqual(evaluate_stop_handover(self.stop_payload(), read_meter(CID), {}, env={}),
+                         (True, "respawn"))
+        # `kill` in other cases, beside an `add` in lower case.
+        for kill in ("KILL", "kIlL", " kill", "kill\n", "\tKill\t"):
+            with self.subTest(kill=kill):
+                self.seed(tokens=100000)
+                self.swarm("add", "v")
+                self.assertEqual(read_meter(CID)["swarm_worker_names"], ["v"])
+                self.assertEqual(self.swarm(kill, "v"), {"decision": "allow"})
+                self.assertEqual(read_meter(CID)["swarm_worker_names"], [])
+        # Every other action, in any case, leaves the roster as it is.
+        self.swarm("add", "u")
+        for other in ("status", "Status", "POST", "", "killall", "add-more"):
+            with self.subTest(other=other):
+                self.assertEqual(self.swarm(other, "u"), {"decision": "allow"})
+                self.assertEqual(read_meter(CID)["swarm_worker_names"], ["u"])
 
     def test_failed_add_leaves_no_phantom_worker(self):
         self.seed(tokens=100000)

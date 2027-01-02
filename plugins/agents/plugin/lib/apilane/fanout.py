@@ -1438,12 +1438,12 @@ def _write_end(slot, settle_one):
     """A writing shard's record once the fan-out is over (R10, R11, al20 R5, R6): the one its
     own thread settled; for a shard that never started, the base it was given and whether the
     lane made its branch or its worktree, which it leaves."""
-    from apilane import run as _run
+    from apilane import run as _run, write as _write
     path = os.path.join(slot.roots_state, "runs", slot.run, "run.json")
     w = slot.w
     if slot.result is None or slot.result.state == "skipped":
-        rec = dict(w, head=w["from_sha"], paths=[], ignored=[], commit="none", refused=[],
-                   state="skipped", error=slot.why)
+        rec = dict(_write.bare(w), head=w["from_sha"], paths=[], ignored=[], commit="none",
+                   refused=[], state="skipped", error=slot.why)
         from apilane import verify as _verify       # al21b R7: what was proven, here nothing
         rec["verify"] = _verify.no_check() if not slot.cmds else {
             "proof": "unverified", "why": "state:skipped", "rounds": 0, "commands": []}
@@ -1720,7 +1720,7 @@ def _prepare_writers(state, slots, ws, record, kwargs, run_shard, check_dirs, se
     ctx.tool = _probe.checktool_verdict(record) is True     # al22 R7
     ctx.resume = _probe.resume_verdict(record) is True      # al25 R8
     for slot, w in zip(slots, ws):
-        slot.w, slot.roots_state = w, roots.state
+        slot.w, slot.roots_state = dict(w), roots.state     # its own: the plan gets no identity
         slot.view.update(branch=w.get("branch"), head=w.get("from_sha"),
                          from_sha=w.get("from_sha"), worktree=w.get("worktree"),
                          repo=w.get("repo"), **{"from": w.get("from")})  # review 1 B2
@@ -1743,6 +1743,7 @@ def _prepare_writers(state, slots, ws, record, kwargs, run_shard, check_dirs, se
         before = os.path.lexists(slot.w["worktree"])
         why = _write.make(slot.w, check_dirs, roots.home, lock=lock, held=True)
         slot.made = not before and os.path.lexists(slot.w["worktree"])
+        _runs.keep_tree(roots, slot.run, slot.w)    # before its turn: read by a resume, and `left`
         slot.exclude = slot.w.pop("exclude", None)  # the done line's, never a record's (al9e)
         return why
 
@@ -1757,7 +1758,7 @@ def _prepare_writers(state, slots, ws, record, kwargs, run_shard, check_dirs, se
             return
 
         def failed(why):
-            return dict(slot.w, head=slot.w["from_sha"], paths=[], ignored=[],
+            return dict(_write.bare(slot.w), head=slot.w["from_sha"], paths=[], ignored=[],
                         commit="refused:git", refused=[], state=shard_state, error=why)
         try:
             try:

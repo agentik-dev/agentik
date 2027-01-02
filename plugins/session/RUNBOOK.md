@@ -60,7 +60,8 @@ resolves to deny, even though Claude Code still reports success. Read section
    fails on a launcher whose tree is gone. A failed check names itself and exits 1. An
    unknown result exits 3 if no check failed.
    Its last rows read the instruction files (section "The instruction files a session
-   loaded"), and none of them fails.
+   loaded"), and none of them fails; after them, `hooks-start` is there only where the plugin's
+   hooks cannot start, and it fails (section "When the guards cannot run").
 
 Until the hooks fire, `agentik session status` and `budget` have no samples
 and say so.
@@ -84,6 +85,31 @@ it on. While it is on, the doctor warns and SessionStart's `systemMessage` says 
 launcher's code is this version or later. Mixed versions are the cost, as before this plugin
 held its code. It cannot fix the shim itself, nor the mod, whose failure is a debug line. It has
 not yet run under a real session.
+
+### When the guards cannot run
+
+A hook whose tool cannot start runs no guard. That is so where the plugin has no launcher that
+runs, where `lib/agentik-tool.conf` cannot be read or has whitespace or a CR around a line, where
+the runner `lib/agentik-session` is gone, and where `CLAUDE_PLUGIN_ROOT` is empty. Then:
+
+- `SessionStart` prints a `systemMessage`: the guards are not running, why, and the command
+  `agentik session doctor`.
+- `PreToolUse` denies `Bash`, `Edit`, `Write`, `MultiEdit`, `Agent`, `Task` and `Workflow`, at
+  exit 0 with a `permissionDecision` of `deny`, and a call whose `tool_name` it cannot read.
+  Every other tool passes, `Read` among them.
+- Every other event exits 0 in silence.
+
+The way out is the terminal: `agentik session doctor` runs the installed CLI, another tree, and
+its `hooks-start` row names the fault. Reinstall the plugin, then restart Claude Code. With
+`CLAUDE_PLUGIN_ROOT` empty the plugin is whole and the row is absent: restart Claude Code.
+
+On a machine with no Python that starts, the doctor cannot run either, so a hook exits 0 there:
+`SessionStart` says so, and no call is denied.
+
+Where the guards do run, a call they cannot judge is denied too. A rule that raises denies
+`Bash`, `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Agent`, `Task` and `Workflow`, the rule
+named. A `PreToolUse` payload that is empty, is not JSON, is nested too deep or is no JSON object
+is denied whatever its tool.
 
 ### The instruction files a session loaded
 
@@ -670,6 +696,35 @@ model is not known (no record yet, its two records disagreeing after a switch,
 a model naming no family, or a helper's own spawn) a Fable helper alone is
 refused: it starts only under a Fable session.
 
+Fable reviews (row s2-fable-reviews-under-opus). Where the session's `helpers.fable` is
+`review`, a main thread's Fable helper under an Opus, Sonnet or Haiku session passes when its
+agent type is a reviewer and the count is not used up. A reviewer's own definition gives
+`tools:` on one line, each entry one of Read, Grep, Glob, LS, NotebookRead, Bash, BashOutput,
+KillShell, Write, TaskStop, TodoWrite, WebFetch and WebSearch in that spelling (Write and Bash,
+since a reviewer writes its report and runs tests). Any other word refuses and is named, and so
+does a form not read for certain: a comment in the list, a list over several lines, a second
+`tools:`, or frontmatter that is not plain `key: value` lines. A type that states `memory:` or
+`mcpServers:` is no reviewer either, since each gives it tools its list does not name. A
+definition is a file whose own `name:` is the type, never a file's name alone, and each one in
+the project's folders and the user's is judged, not the nearest alone; a plugin's type is found
+as below.
+
+The count is `helpers.fable_max` (2) for a session's life, in `fable.json` in the session's
+folder, so it survives a resume. In a chain (`CLAUDE_SESSION_CHAIN`) it is one count for the
+chain and the local day, in `respawn/<chain>/fable.json`; a later day on that file counts too,
+so a clock set back gives none, and a clock once set far ahead holds the count until the person
+removes that day, which the refusal names. It is taken under `.fable.lock`, so two calls cannot
+both take the last; a count or folder that cannot be read or written refuses. A call that the
+role check refuses uses none; one that the budget posture, another hook or the person refuses
+later has used one. Only the user file's defaults and the profile's body set either key, from
+the next session or the next `set`; a repository's file cannot. `agentik session rules`,
+`status` and `describe config helpers.fable --json` give both and the count, or `count not
+read` where it cannot be reached; `status` prints its line only where one of the two is set or
+a Fable helper has been counted. From a shell that is not the session's own, `status` gives
+the count of the chain whose `sitting.json` names the session, else the session's alone, and
+says which; `rules` in no session gives none. A profile's pin wins, a helper's own call is
+refused as before, and `house_rules: off` turns all of it off.
+
 The type's model counts. A call that names no `model` is judged, by the family
 rule and the role check alike, on the `model:` in its agent type's frontmatter.
 A type is found as Claude Code names it: by the file's frontmatter `name:`,
@@ -975,6 +1030,16 @@ line names no number.
   its other lines are ``- hand: <what>; `<command>` ``, one step on the
   owner's hand each, the line ending in one code span (the command, no
   backtick in it) with `; ` before it, `<what>` free to hold a `;`.
+  `## Limits` is optional. Write `- none` or one line per limit.
+  `- <restriction>; covers <scope>; by <author>, <date>[, <source>]; until <event>`
+  Keep the line word for word until its event. Only the owner can set
+  a standing limit. Use `standing` for an owner limit without a sourced
+  event. When it ends, record in Handover
+  `- limit ended: <restriction>; <evidence>`, which ends a limit only
+  where no other limit shares its restriction; else name the one that ended:
+  `- limit ended: <restriction>; covers <scope>; <evidence>`.
+  A fenced example is no limit and no ending. Other work continues.
+  Ending a limit grants no permission.
   `agentik-session charter show [REPO...] [--json]` reads each REPO's
   newest charter (the greatest date, then n, any suffix) under `--dir`, else
   the REPO's own `session.charter.dir`; the default REPO is the git top of
@@ -1215,10 +1280,19 @@ prompt and a line says so; each restart looks again, sends `run.prompt` once
 the folder is there, and says which it did. A prompt given on the line is
 never changed.
 
+On agy and Auggie `run` hands `run.prompt` to Harness in the environment, as
+`AGENTIK_START_PROMPT`, and Harness sends it as the first prompt. Your own
+prompt, or an option that resumes a conversation, goes alone. A successor gets
+its handover's text. Where the repo has no charter folder, one line says that no
+prompt is sent. A Harness without this support starts the host with no
+prompt, so update the two together. `--dry-run` prints the variable
+with the prompt's text, or names `run.prompt` under `--style`, and `--preview`
+says `"source": "charter"` with the charter's path.
+
 If you set `session.charter.dir`, check `session.run.prompt` too. The shipped
 prompt names `history/sittings`. For Claude and Codex, `run --preview` reports
 a blocker when that prompt points to a different folder from the selected
-charter. It leaves custom prompts for you to check and never rewrites them.
+charter; for agy and Auggie it says so under `next`. It leaves custom prompts for you to check and never rewrites them.
 
 A list flag
 (`--add-dir`, `--tools`, `--allowedTools`, `--disallowedTools`,
@@ -1285,7 +1359,10 @@ hang-up the launcher writes nothing more to the terminal).
   The checkpoint refuses, exit 2 and nothing written, a charter that
   `git status --porcelain` reads as modified, staged or untracked: `<file> is
   not committed; commit it first: <the same line>`. With `--commit` a tracked charter passes,
-  an untracked one never. A failed Git read holds a dated charter.
+  an untracked one never. A failed Git read holds a dated charter. The checkout is the
+  one git finds from the charter's folder: an exported `GIT_DIR` or `GIT_WORK_TREE` does
+  not choose it. A bare repository itself is not read as a checkout (git refuses it, which
+  is a failed read and no evidence of its head), while its linked worktrees are read as before.
   Legacy free-form paths keep the unknown-status warning. An exit line left uncommitted leaves main dirty, and holds every
   sibling that merges only into a clean main.
 

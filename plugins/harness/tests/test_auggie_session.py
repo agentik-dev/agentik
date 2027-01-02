@@ -14,6 +14,7 @@ from agentik_harness.auggie_session import AuggieAdapter
 from agentik_harness.hooks import handle_auggie_hook_event
 
 from agentik_harness.session_loop import SessionSupervisor
+from tests import _auggie_host
 from tests.test_harness import HarnessBase
 from tests.test_session_loop import FAKE_AGY
 from tests._timing import scaled
@@ -43,7 +44,7 @@ class AuggieSessionTest(HarnessBase):
         sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
         adapter.prepare(sup)
         os.environ.update(sup.child_env())
-        handle_auggie_hook_event("SessionStart", dict(session_id="parent", cwd=self.repo))
+        handle_auggie_hook_event("SessionStart", _auggie_host.payload(self.repo, "parent"))
         return adapter
 
     def test_worker_publication(self):
@@ -111,15 +112,14 @@ class AuggieSessionTest(HarnessBase):
         self.assertNotIn("--resume", out + err)
 
 
-    def test_linux_session_log_without_payload_usage(self):
+    def test_session_log_without_payload_usage(self):
         from agentik_harness.statusline import _auggie_log_tokens
         sid = "fixture-linux.1"
-        log = (Path(self.home) / ".augment/sessions-v2" / str(Path.cwd()).replace("/", "-")
-               / (sid + ".jsonl"))
+        log = _auggie_host.folder(self.home, os.getcwd()) / (sid + ".jsonl")
         self.assertIsNone(_auggie_log_tokens(os.getcwd(), sid, os.environ))
         self.write(str(log), "bad log")
         self.assertIsNone(_auggie_log_tokens(os.getcwd(), sid, os.environ))
-        self.write(str(log), '{"usage":{"total_tokens":200}}\n{"usage":{"total_tokens":139999}}\n')
+        self.write(str(log), _auggie_host.line(200) + _auggie_host.line(179999))
         for invalid in (".hidden", "bad..id", "../escape", "sub/file", "x" * 129):
             with self.subTest(invalid=invalid), mock.patch("os.open") as opened:
                 self.assertIsNone(_auggie_log_tokens(os.getcwd(), invalid, os.environ))
@@ -127,11 +127,11 @@ class AuggieSessionTest(HarnessBase):
         adapter = AuggieAdapter([])
         sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
         adapter.prepare(sup)
-        result = handle_auggie_hook_event("Stop", dict(conversation_id=sid, cwd=os.getcwd()),
+        result = handle_auggie_hook_event("PostToolUse", _auggie_host.payload(os.getcwd(), sid),
                                           sup.child_env())
-        self.assertEqual(result["hookSpecificOutput"]["decision"], "block")
+        self.assertIn("respawn --handover", result["hookSpecificOutput"]["additionalContext"])
 
-    def test_busy_stops_delay_request_and_termination(self):
+    def test_busy_stops_delay_termination(self):
         adapter = self.bound()
         busy = [dict(agent_state=state) for state in
                 ("working", "tool_use", "reviewing", "initializing", "error")]
@@ -139,16 +139,16 @@ class AuggieSessionTest(HarnessBase):
                      "tool_confirmation_pending", "continuationActive", "pending_tool_calls",
                      "running_tools")])
 
+        _auggie_host.write_log(self.home, self.repo, 179999, "parent")
+
         def stop(**fields):
-            payload = dict(session_id="parent", cwd=self.repo, usage=dict(total_tokens=139999))
-            return handle_auggie_hook_event("Stop", dict(payload, **fields))
+            return handle_auggie_hook_event("Stop", _auggie_host.payload(self.repo, "parent", **fields))
 
         for fields in busy:
             with self.subTest(fields=fields):
                 self.assertNotIn("hookSpecificOutput", stop(**fields))
                 self.assertNotIn("handover_requested", adapter.successor(os.environ)[2])
-        self.assertEqual(stop(agent_state="idle")["hookSpecificOutput"]["decision"], "block")
-        self.assertIn("already requested", stop()["systemMessage"])
+        self.assertNotIn("hookSpecificOutput", stop(agent_state="idle"))
         self.assertEqual(self.run_cli("respawn", "--handover", "handover.md")[0], 0)
 
         sup = SessionSupervisor([], adapter=adapter, auto_rotate=True, quiet_seconds=0)
@@ -167,44 +167,6 @@ class AuggieSessionTest(HarnessBase):
         sup.terminate_child.assert_called_once_with()
         self.assertEqual(list(events), [])
 
-    def test_interactive_opt_out_keeps_auggie_stop_manual(self):
-        self.bound()
-        payload = dict(session_id="parent", cwd=self.repo, usage=dict(total_tokens=139999))
-        for setting in ("off", "on"):
-            self.write(os.path.join(self.repo, ".agentik", "config.yaml"),
-                       "context:\n  auto_handover_interactive: %s\n" % setting)
-            reply = handle_auggie_hook_event("UserPromptSubmit", payload)
-            notice = reply["hookSpecificOutput"]["additionalContext"]
-            stop = handle_auggie_hook_event("Stop", payload)
-            if setting == "off":
-                self.assertIn("automatic handover is off", notice)
-                self.assertIn("manually", notice)
-                self.assertNotIn("run agentik harness respawn", notice)
-                self.assertNotIn("hookSpecificOutput", stop)
-            else:
-                self.assertIn("run agentik harness respawn --handover FILE", notice)
-                self.assertEqual(stop["hookSpecificOutput"]["decision"], "block")
-
-    def test_stop_latch_and_no_supervisor(self):
-        adapter = AuggieAdapter([])
-        sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
-        adapter.prepare(sup)
-        env = sup.child_env()
-        payload = dict(conversation_id="unit-test-1", cwd=self.repo, usage=dict(total_tokens=139999))
-        def stop(**kwargs):
-            return handle_auggie_hook_event("Stop", dict(payload, **kwargs), env)
-        self.assertNotIn("hookSpecificOutput", handle_auggie_hook_event("Stop", payload))
-        self.assertNotIn("hookSpecificOutput", stop(running_subagents=1))
-        block = stop()["hookSpecificOutput"]
-        self.assertEqual(block["decision"], "block")
-        self.assertIn("respawn --handover", block["reason"])
-        self.assertIn("Wait for the next user request.", block["reason"])
-        self.assertNotIn("--done", block["reason"])
-        self.assertEqual(adapter.successor(env)[2]["handover_requested"], 1)
-        second = stop()
-        self.assertNotIn("hookSpecificOutput", second)
-        self.assertIn("already requested", second["systemMessage"])
-
     def test_chartered_no_handover_and_passthrough(self):
         self.fake(FAKE)
         os.environ["TEST_MODE"] = "plain"
@@ -220,6 +182,51 @@ class AuggieSessionTest(HarnessBase):
             with self.assertRaises(SystemExit):
                 self.run_cli("session", "--host", "auggie", "--exec", "--", "--example")
             execute.assert_called_once_with(str(self.host), [str(self.host), "--example"], mock.ANY)
+
+    def test_start_prompt_goes_only_where_nothing_else_starts_the_work(self):
+        self.fake(FAKE)
+        text = "Read the newest charter."
+        os.environ.update(TEST_MODE="plain", AGENTIK_START_PROMPT=text)
+        cases = [
+            ([], [], [text]),
+            (["-m", "example"], ["--rules", "r.md"], ["--model", "example", "--rules", "r.md", text]),
+            (["-i", "mine"], [], ["mine"]),
+            ([], ["mine"], ["mine"]),
+            ([], ["--", "mine"], ["--", "mine"]),
+            ([], ["--resume", "one"], ["--resume", "one"]),
+            ([], ["-c"], ["-c"]),
+            ([], ["--session=/log"], ["--session=/log"]),
+            ([], ["--session", "/log"], ["--session", "/log"]),
+        ]
+        for options, own, want in cases:
+            with self.subTest(options=options, own=own):
+                self.log.unlink(missing_ok=True)
+                rc, out, err = self.run_cli("session", "--host", "auggie", "--auto-rotate",
+                                            *options, "--", *own)
+                self.assertEqual(rc, 0, out + err)
+                call, = self.calls()
+                self.assertEqual(call["args"], want)
+                self.assertIsNone(call["start"])
+
+    def test_start_prompt_stays_out_of_successors_handovers_and_direct_runs(self):
+        self.fake(FAKE)
+        os.environ["AGENTIK_START_PROMPT"] = "Read the newest charter."
+        rc, out, err = self.run_cli("session", "--host", "auggie", "--auto-rotate")
+        self.assertEqual(rc, 0, out + err)
+        first, second = self.calls()
+        self.assertEqual(first["args"], ["Read the newest charter."])
+        self.assertIn("Run the fixture check.", second["args"][-1])
+        self.assertNotIn("newest charter", second["args"][-1])
+        self.assertEqual([first["start"], second["start"]], [None, None])
+        for mode, options in (("matched", ["--handover", "handover.md"]), ("plain", [])):
+            with self.subTest(options=options):
+                self.log.unlink()
+                os.environ["TEST_MODE"] = mode
+                rc, out, err = self.run_cli("session", "--host", "auggie", *options)
+                self.assertEqual(rc, 0, out + err)
+                call, = self.calls()
+                self.assertNotIn("newest charter", "".join(call["args"]))
+                self.assertIsNone(call["start"])
 
     def test_charter_from_subdirectory(self):
         self.fake(FAKE)
@@ -240,12 +247,13 @@ class AuggieSessionTest(HarnessBase):
 
     def test_prompt_fields_through_hook_cli(self):
         def hook(event, **fields):
-            payload = dict(session_id="fresh", cwd=self.repo, **fields)
+            payload = _auggie_host.payload(self.repo, "fresh", **fields)
             with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
                 rc, out, err = self.run_cli("hook", "--host", "auggie", event)
             self.assertEqual(rc, 0, err)
             self.assertTrue(json.loads(out)["continue"])
 
+        # The host sends `user_prompt`. `prompt`, which is read first, keeps its table.
         # A trailing space changes the digest, even though blank fields are skipped.
         missing = object()
         expected = AuggieAdapter([]).seed(str(self.handover))[-1]
@@ -265,16 +273,67 @@ class AuggieSessionTest(HarnessBase):
                     if alternate is not missing:
                         fields["user_prompt"] = alternate
                     match = first if first is not None else second
-                    hook("UserPromptSubmit", **fields)
+                    hook("PromptSubmit", **fields)
                     doc = adapter.successor(os.environ)[2]
                     self.assertIs(doc.get("submitted"), match)
                     self.assertEqual(bool(adapter.unconfirmed(doc)), match is not True)
-                    hook("UserPromptSubmit", **fields)
+                    hook("PromptSubmit", **fields)
                     hook("PreToolUse", tool_name="read", prompt=" ")
                     doc = adapter.successor(os.environ)[2]
                     self.assertEqual(doc.get("user_turns", 0), int(match is False))
                     self.assertIs(doc.get("submitted"), match)
                     self.assertEqual(bool(adapter.unconfirmed(doc)), match is False)
+
+    def hook(self, event, driver="auggie", **fields):
+        """The hook command, as the host runs it."""
+        sent = json.dumps(_auggie_host.payload(self.repo, **fields))
+        with mock.patch("sys.stdin", io.StringIO(sent)):
+            rc, out, err = self.run_cli("hook", "--host", driver, event)
+        self.assertEqual(rc, 0, err)
+        return json.loads(out)
+
+    def test_the_prompt_event_under_both_names(self):
+        for event in ("PromptSubmit", "UserPromptSubmit"):
+            with self.subTest(event=event, driver="auto"):
+                # The event's name alone says whose it is.
+                self.assertIn("ak-aug", self.hook(event, "auto", user_prompt="x")["systemMessage"])
+            with self.subTest(event=event), mock.patch.dict(os.environ):
+                adapter = AuggieAdapter([])
+                seeded = adapter.seed(str(self.handover))[-1]
+                sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
+                adapter.prepare(sup)
+                os.environ.update(sup.child_env())
+                self.assertIn("BUSY", self.hook(event, user_prompt=seeded)["systemMessage"])
+                doc = adapter.successor(os.environ)[2]
+                self.assertIs(doc.get("submitted"), True)
+                self.assertEqual(doc.get("agent_state"), "working")
+                self.assertNotIn("user_turns", doc)
+                self.assertFalse(adapter.unconfirmed(doc))
+                # One turn, though a settings file that holds both entries may run the hook twice.
+                self.hook(event, user_prompt="Name the next step.")
+                self.hook("PromptSubmit", user_prompt="Name the next step.")
+                self.assertEqual(adapter.successor(os.environ)[2]["user_turns"], 1)
+
+    def test_the_help_names_the_prompt_event(self):
+        rc, out, err = self.run_cli("hook", "--help")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Auggie's prompt event is PromptSubmit", " ".join(out.split()))
+
+    def test_a_reply_names_the_event_that_the_host_sent(self):
+        _auggie_host.write_log(self.home, self.repo, 179999)
+        for event, field, named in (("PromptSubmit", None, "PromptSubmit"),
+                                    ("UserPromptSubmit", None, "UserPromptSubmit"),
+                                    ("PromptSubmit", "PromptSubmit", "PromptSubmit"),
+                                    ("UserPromptSubmit", "PromptSubmit", "PromptSubmit"),
+                                    ("PromptSubmit", "other", "PromptSubmit"),
+                                    ("SessionStart", "SessionStart", "SessionStart")):
+            with self.subTest(event=event, field=field):
+                fields = {"hook_event_name": field} if field else {}
+                reply = self.hook(event, **fields)
+                self.assertEqual(reply["hookSpecificOutput"]["hookEventName"], named)
+                self.assertIn("RESPAWN", reply["hookSpecificOutput"]["additionalContext"])
+                if event != "SessionStart":
+                    self.assertIn("BUSY", reply["systemMessage"])
 
     def test_fresh_session_with_alternate_prompt(self):
         self.fake(FAKE)
@@ -488,49 +547,54 @@ first = not path.exists()
 launch = os.environ.get("AGENTIK_LAUNCH_ID")
 with path.open("a") as f:
     f.write(json.dumps(dict(launch=launch, args=sys.argv[1:], terminal=os.fstat(0).st_ino,
-                            sup=os.environ.get("AGENTIK_SUPERVISOR_PID"))) + "\n")
+                            sup=os.environ.get("AGENTIK_SUPERVISOR_PID"),
+                            start=os.environ.get("AGENTIK_START_PROMPT"))) + "\n")
 mode = os.environ.get("TEST_MODE")
 if not launch or mode == "idle":
     sys.exit(0)
 from agentik_harness.hooks import handle_auggie_hook_event as hook
 from agentik_harness.cli import main
 generation = len(path.read_text().splitlines())
-payload = dict(session_id="generation-%d" % generation, cwd=os.getcwd(),
-               prompt=sys.argv[-1], usage=dict(total_tokens=500))
+payload = dict(conversation_id="generation-%d" % generation, cwd=os.getcwd(),
+               user_prompt=sys.argv[-1])
+log = Path(os.environ["HOME"], ".augment/sessions-v2", "--%s--" % os.getcwd()[1:].replace("/", "-"),
+           payload["conversation_id"] + ".jsonl")
+log.parent.mkdir(parents=True, exist_ok=True)
+log.write_text(json.dumps(dict(message=dict(usage=dict(totalTokens=500)))) + "\n")
 if mode in ("alternate", "alternate_mismatch"):
     import subprocess
     def send(event, **fields):
-        payload = dict(session_id="fresh", cwd=os.getcwd(), **fields)
+        payload = dict(conversation_id="fresh", cwd=os.getcwd(), **fields)
         result = subprocess.run([sys.executable, os.environ["TEST_CLI"], "hook", "--host",
                                  "auggie", event], input=json.dumps(payload), text=True,
                                 capture_output=True, check=True)
         assert json.loads(result.stdout)["continue"]
-    send("UserPromptSubmit", prompt=None, user_prompt=sys.argv[-1] if mode == "alternate" else "other")
+    send("PromptSubmit", user_prompt=sys.argv[-1] if mode == "alternate" else "other")
     if mode == "alternate_mismatch":
         send("PreToolUse", tool_name="read")
     with path.open("a") as f:
         f.write(json.dumps(dict(sent=mode)) + "\n")
     sys.exit(0)
 if mode in ("mismatch", "tool_only", "tool_then_mismatch", "matched"):
-    tool = dict(session_id=payload["session_id"], cwd=os.getcwd(), tool_name="read")
+    tool = dict(conversation_id=payload["conversation_id"], cwd=os.getcwd(), tool_name="read")
     if mode in ("tool_only", "tool_then_mismatch"):
         hook("PreToolUse", tool)
     if mode != "tool_only":
-        hook("UserPromptSubmit", payload if mode == "matched" else dict(payload, prompt="other"))
+        hook("PromptSubmit", payload if mode == "matched" else dict(payload, user_prompt="other"))
         hook("PreToolUse", tool)
-        hook("UserPromptSubmit", dict(payload, prompt="other") if mode == "matched" else payload)
+        hook("PromptSubmit", dict(payload, user_prompt="other") if mode == "matched" else payload)
     sys.exit(0)
-hook("UserPromptSubmit", payload)
+hook("PromptSubmit", payload)
 if generation == 2 and mode in ("turns", "duplicates", "no_turns"):
     if mode != "no_turns":
-        hook("UserPromptSubmit", payload)
-        hook("PreToolUse", dict(payload, prompt="tool"))
-        hook("UserPromptSubmit", dict(payload, agent_id="helper", prompt="worker"))
-        hook("UserPromptSubmit", dict(payload, parent_session_id="parent", prompt="child"))
+        hook("PromptSubmit", payload)
+        hook("PreToolUse", dict(payload, user_prompt="tool"))
+        hook("PromptSubmit", dict(payload, agent_id="helper", user_prompt="worker"))
+        hook("PromptSubmit", dict(payload, parent_session_id="parent", user_prompt="child"))
         for turn in (1, 2, 1):
-            hook("UserPromptSubmit", dict(payload, prompt=None, user_prompt="continue", turn_id=turn))
+            hook("PromptSubmit", dict(payload, user_prompt="continue", turn_id=turn))
         if mode == "turns":
-            hook("UserPromptSubmit", dict(payload, prompt=" ", user_prompt="another"))
+            hook("PromptSubmit", dict(payload, user_prompt="another"))
     Path("second.md").write_text("## Next act\nSecond check.\n")
     sys.exit(main(["respawn", "--handover", "second.md"]))
 if first and mode != "plain":

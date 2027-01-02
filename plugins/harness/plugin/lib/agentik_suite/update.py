@@ -806,6 +806,7 @@ class Update:
                "ran": list(ran), "wrote": list(wrote), "doctor": checked}
         if self.o["dry_run"]:
             obj["steps"] = [apply.step_json(s) for s in steps]
+            obj["store"] = self.store_line(steps)
         if error:
             obj["error"] = error
         self.t.json(obj)
@@ -1453,6 +1454,25 @@ class Update:
             )
         return 2
 
+    def store_line(self, steps):
+        """What an install of the session or the harness would meet at the store, a takeover or a
+        hold; None for neither, and where the run comes to no such install: no other reads the store.
+        With only an update of one planned, what it brings is not known: the line is a condition."""
+        programs = [os.path.basename(a) for s in self.runnable(steps) if s["command"].endswith(" install-cli")
+                    for a in shlex.split(s["command"])]
+        try:
+            from agentik_core import activation
+            if set(programs) & set(activation.CLIENTS):
+                return activation.preview(self.env)
+            if any(s["state"] == "blocked" for s in self.prereqs):  # the run stops before its updates
+                return None
+            names = [e["name"] for e in self.order if "agentik-" + e["name"] in activation.CLIENTS]
+            line = activation.preview(self.env) if names else None
+            return line and ("if the update of %s brings a newer version, its install meets this: %s"
+                             % (" or ".join(names), line))
+        except Exception as e:  # the plan's other lines stand
+            return "the store could not be read (%s: %s)" % (type(e).__name__, e)
+
     def main(self):
         for name in self.nouns:
             if not tools.NAME.match(name):
@@ -1484,6 +1504,9 @@ class Update:
                 return 0
             self.title()
             apply.show(self.cmd, steps)
+            store = self.store_line(steps)
+            if store:
+                self.t.line("update.ancestry.named", line=store)
             self.hints()
             self.suite_close()
             return 0

@@ -41,6 +41,9 @@ def box(tmp_path):
     (install / "hooks").mkdir(parents=True)
     (install / "hooks" / "hooks.json").write_text(json.dumps({"hooks": {
         e: WAITER if e in doctor.WAITER_EVENTS else [] for e in doctor.HOOK_EVENTS}}))
+    (install / "bin").mkdir()
+    for name in ("hooks/run", "bin/agentik-session"):       # what the hooks run: it starts
+        _exe(install / name, "exit 0\n")
     plugins = [{"id": doctor.PLUGIN_ID, "version": "2.0.0", "enabled": True,
                 "installPath": str(install)}]
     (tmp_path / "plugins.json").write_text(json.dumps(plugins))
