@@ -488,23 +488,35 @@ class GitLate(Exception):
     """A read git did not answer in time: nothing is known of the tree, neither way."""
 
 
-def _git(cwd, *args) -> subprocess.CompletedProcess:
-    argv = ["git", "-C", str(cwd), *args]
+def _git(cwd, *args, named=False) -> subprocess.CompletedProcess:
+    """D1's settings (row s1-git-embedded-bare-repository): git refuses a planted folder of a
+    repository's shape (way W1). `worktree add` keeps the owner's hooks, as a commit does.
+    `named`: `cwd` is the run's repository, which the owner names; where it is a bare repository
+    git itself would enter by the folder, and nothing encloses it (`gitguard.standalone_bare`),
+    the call names it with `--git-dir` (D4), as the base entered it by folder. A shape planted at
+    a checkout's top or below it is never named, and git refuses one it finds below a top."""
+    from agentik_core import gitguard
+    owner = args[0] == "worktree"      # `worktree add` may fetch a blob in a partial clone
+    bare = named and gitguard.standalone_bare(cwd)
+    lead = ("--git-dir=" + os.path.abspath(cwd),) if bare else ()
+    argv = gitguard.git_argv(str(cwd), lead + args, owner=owner)
     limit = gitinfo.WRITE_TIMEOUT if args[0] in SLOW_VERBS else gitinfo._TIMEOUT
     try:
-        return gitinfo.run_git(argv, capture_output=True, text=True, timeout=limit)
+        return gitinfo.run_git(argv, env=gitguard.git_env(owner=owner), capture_output=True, text=True,
+                               timeout=limit)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(argv, LATE, "", "git timed out")
 
 
-def _out(cwd, *args) -> str | None:
-    r = _git(cwd, *args)
+def _out(cwd, *args, named=False) -> str | None:
+    """git's answer, or None; `named` as `_git`'s (review 15, F1)."""
+    r = _git(cwd, *args, named=named)
     return r.stdout.strip() if r.returncode == 0 else None
 
 
-def _read(cwd, *args) -> str | None:
+def _read(cwd, *args, named=False) -> str | None:
     """`_out`, but GitLate where git did not answer in time."""
-    r = _git(cwd, *args)
+    r = _git(cwd, *args, named=named)
     if r.returncode == LATE:
         raise GitLate(f"git {args[0]} did not answer in time")
     return r.stdout.strip() if r.returncode == 0 else None
@@ -560,7 +572,8 @@ def stage(repo: Path, rid: str, base: str, note: Callable | None = None
         except GitLate as e:
             return None, f"{e} in {wt}"
     else:
-        r = _git(repo, "worktree", "add", str(Path(".claude") / "worktrees" / rid), "-b", rid, base)
+        r = _git(repo, "worktree", "add", str(Path(".claude") / "worktrees" / rid), "-b", rid, base,
+                 named=True)
         if r.returncode != 0:
             return None, _git_why(r, "git worktree add")
     link_venvs(repo, wt, note)
@@ -1125,13 +1138,14 @@ def sha_lines(repo: Path, sha: str, lines: list, env: dict, pick=None,
     top = tempfile.mkdtemp(prefix=prefix)
     tree = Path(top) / "tree"
     try:
-        r = _git(repo, "worktree", "add", "--detach", str(tree), sha)
+        r = _git(repo, "worktree", "add", "--detach", str(tree), sha, named=True)
         if r.returncode != 0:
             return None, _git_why(r, "git worktree add")
         link_venvs(repo, tree, note)
         return run_lines(tree, lines, env, pick), None
     finally:
-        removed = _git(repo, "worktree", "remove", "--force", str(tree)).returncode == 0
+        removed = _git(repo, "worktree", "remove", "--force", str(tree),
+                       named=True).returncode == 0
         mine = os.path.realpath(top) + os.sep
         shutil.rmtree(top, ignore_errors=True)
         if not removed:                 # never a prune: it drops other sittings' trees (N1)
@@ -1157,7 +1171,7 @@ def _drop_records(repo: Path, inside: str) -> None:
     """Second review N1: the repo's worktree entries whose `gitdir` file points under
     `inside`, read from each entry, never guessed by name, removed; every other record is
     left as it is, since the loop never removes or prunes a tree it did not make."""
-    common = _out(repo, "rev-parse", "--git-common-dir")
+    common = _out(repo, "rev-parse", "--git-common-dir", named=True)
     if not common:
         return
     d = Path(common) if os.path.isabs(common) else Path(repo) / common
@@ -1745,7 +1759,7 @@ class _Run:
             return None
         if self.max_rows is not None and self.spawned >= self.max_rows:
             return "max-rows"
-        pin = _out(self.repo, "rev-parse", "--verify", "--quiet", "main^{commit}")
+        pin = _out(self.repo, "rev-parse", "--verify", "--quiet", "main^{commit}", named=True)
         wt, head = stage(self.repo, p["id"], "main", self.unlinked)   # a landed base is on main
         if wt is None:
             self.log(f"{p['id']}: stage: {head}")

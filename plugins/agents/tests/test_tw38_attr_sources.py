@@ -195,7 +195,8 @@ class UnbornLostTest(unittest.TestCase):
         S.put(os.path.join(self.tree, "b.md"), "b\n")
 
     def test_an_unborn_head_with_a_filter_lists_its_paths(self):
-        got = W.lost({"worktree": self.tree, "repo": self.tree})
+        with mock.patch.object(W, "same", lambda w: None):   # no worktree of the lane's here
+            got = W.lost({"worktree": self.tree, "repo": self.tree})
         self.assertEqual((got["paths"], got["refused"]), ([".gitattributes", "a.txt", "b.md"],
                                                           False), got)
         self.assertFalse(os.path.exists(self.mark), "the clean filter ran")

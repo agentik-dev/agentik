@@ -18,9 +18,9 @@ def folder(home, workspace):
     return Path(home) / ".augment/sessions-v2" / ("--%s--" % path[1:].replace("/", "-"))
 
 
-def line(total):
+def line(total, window=304768):
     """One line of the log. The details add up to more than the count, so a reader that adds them is seen."""
-    detail = {"systemPromptTokens": 3007, "toolDefinitionsTokens": 7571, "maxContextTokens": 304768}
+    detail = {"systemPromptTokens": 3007, "toolDefinitionsTokens": 7571, "maxContextTokens": window}
     return json.dumps({"message": {"usage": {"totalTokens": total}, "detailedContextUsage": detail}}) + "\n"
 
 

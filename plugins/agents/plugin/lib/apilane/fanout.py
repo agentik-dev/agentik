@@ -1743,6 +1743,7 @@ def _prepare_writers(state, slots, ws, record, kwargs, run_shard, check_dirs, se
         before = os.path.lexists(slot.w["worktree"])
         why = _write.make(slot.w, check_dirs, roots.home, lock=lock, held=True)
         slot.made = not before and os.path.lexists(slot.w["worktree"])
+        _runs.keep_tree(roots, slot.run, slot.w)    # before its turn: read by a resume, and `left`
         slot.exclude = slot.w.pop("exclude", None)  # the done line's, never a record's (al9e)
         return why
 

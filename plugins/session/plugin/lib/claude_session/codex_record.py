@@ -574,8 +574,9 @@ def clean(s, limit: int = 60) -> str:
 def project(cwd) -> str:
     """The folder's repository name: its Git top's base name, else the folder's own."""
     try:
-        p = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
-                           capture_output=True, text=True, timeout=5)
+        from agentik_core import gitguard   # D1: git refuses a planted folder (way W1)
+        p = subprocess.run(gitguard.git_argv(str(cwd), ["rev-parse", "--show-toplevel"]),
+                           env=gitguard.git_env(), capture_output=True, text=True, timeout=5)
         top = p.stdout.strip() if p.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         top = ""

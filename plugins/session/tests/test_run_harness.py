@@ -241,6 +241,16 @@ def test_session_says_what_harness_places(host):
         assert cli._harness_places(host, words), words
 
 
+def test_auggies_session_option_names_a_conversation_in_one_word_too():
+    """The same lines again: agy has no such option."""
+    for words in (["--session=/log"], ["--model", "m", "--session=/log"], ["--session", "/log"]):
+        assert not cli._harness_places("auggie", words), words
+    assert cli._harness_places("agy", ["--session=/log"])
+    assert not cli._harness_places("agy", ["--session", "/log"])
+    for host in ("agy", "auggie"):
+        assert cli._harness_places(host, ["--model", "--session=/log"])
+
+
 @pytest.mark.parametrize("host", ["agy", "auggie"])
 def test_the_dry_run_shows_the_start_prompt_that_goes(place, host):
     start = ["agentik-harness", "session", "--driver", host, "--auto-rotate"]

@@ -192,12 +192,28 @@ def check_env(tree, drop):
 
 
 def env_digest(env):
-    """Each name of `env` but the job's mark and its grant (`gate.GRANT_ENV`, hw6 B5), mapped
-    to its value's SHA-256, 16 hex digits: the record holds no value (brief 2, R2)."""
+    """Each name of `env` but the job's mark, its grant (`gate.GRANT_ENV`, hw6 B5) and a test
+    time factor (`gate.TIME_FACTOR`, row 236) at most `gate.FACTOR_LOADED` or one that reads as
+    the default, mapped to its value's SHA-256, 16 hex digits: the record holds no value (brief
+    2, R2). The factor lengthens a test's own time bounds, and some tests assert such a bound,
+    so a higher one is kept and compared (review 1, F4): a check at 50 proves nothing for a
+    landing at 3, nor the other way round."""
     import hashlib
     from . import gate
     return {k: hashlib.sha256(v.encode("utf-8", "surrogateescape")).hexdigest()[:16]
-            for k, v in sorted(env.items()) if k != gate.JOB_MARK and k not in gate.GRANT_ENV}
+            for k, v in sorted(env.items())
+            if k != gate.JOB_MARK and k not in gate.GRANT_ENV
+            and (k != gate.TIME_FACTOR or gate.factor_compared(v))}
+
+
+def _factor_free(digests):
+    """`digests` less a `gate.TIME_FACTOR` whose digest is that of 3 or 4, the gate's own
+    factors, which an older record digested (review 1, F4)."""
+    from . import gate
+    low = {_value_digest(str(v)) for v in (gate.FACTOR_CALM, gate.FACTOR_LOADED)}
+    if not isinstance(digests, dict) or digests.get(gate.TIME_FACTOR) not in low:
+        return digests
+    return {k: v for k, v in digests.items() if k != gate.TIME_FACTOR}
 
 
 def held_digest():
@@ -229,9 +245,14 @@ def env_differs(was, now, held=None, ignore=()):
     whatever its caller held (`_runner.git_env`), so they never set two checks apart, and the
     landing's own environment holds them where its builder's check record does not
     (s2-live-wiring-settle-landing, the check of c6f4765aa). Nor are `QUIET`'s, for the same
-    reason (s2-gate-graft-advice R7)."""
+    reason (s2-gate-graft-advice R7). `gate.TIME_FACTOR` is compared where `env_digest` kept
+    it, a factor over `gate.FACTOR_LOADED`, since the factor lengthens a test's own time bounds
+    and some tests assert such a bound (row 236, review 1's F4). A record written before
+    `env_digest` left a low factor out holds a digest of whatever was typed: one of 3 or 4
+    proves as if it were not there (`_factor_free`), and any other is compared."""
     from . import gate
     held = held or {}
+    was, now = _factor_free(was), _factor_free(now)
     skipped = set(ignore) | set(PINNED) | set(QUIET)
     return next((k for k in sorted(set(was) | set(now))
                  if k not in skipped and k not in gate.GRANT_ENV and not gate.withheld(k)
@@ -401,6 +422,8 @@ def _recorded(tree, env, path, rec, root, gid, log, chosen, made=None):
         if rec is not None and code is not None:
             end_dirt = _dirt(tree) if made is None else made.changed()
             rec.update(chosen.fields())
+            if cut is None:
+                rec.update(chosen.times())
             rec.update(ended=time.time(), exit=code, cut=cut,
                        clean=start_dirt == [] and end_dirt == [] and rec["head"] is not None
                        and final_head() == rec["head"])
@@ -1004,6 +1027,41 @@ def completed(log, begin, names, code):
     return names[:max(0, at - 1)]
 
 
+_RAN = re.compile(r"check-affected: ran (\d+)/(\d+) (\S+) in (\d+(?:\.\d+)?) s, exit (-?\d+)\Z")
+
+
+def component_seconds(log, begin, names):
+    """Row 236: [{name, seconds, exit}] of those of `names`, what `make check` selects in its
+    order, that `SELECTOR` ran, read from the job's `log` from `begin` on: for each index, the
+    last line it writes after that component, whole, its number, count and name as they must
+    be, that comes after that component's own `run` line (`gate.REACHED`, whole) and before the
+    next one's (review 1, F2), the red one that ended the run included. What a component prints
+    before the next one's `run` line can so change no earlier component's line, nor one with no
+    `run` line of its own. None where the log cannot be read."""
+    from . import gate
+    if log is None or begin is None:
+        return None
+    runs = [("%s%d/%d %s" % (gate.REACHED, i, len(names), name)).encode("utf-8", "surrogateescape")
+            for i, name in enumerate(names, 1)]
+    got, at = {}, 0                     # at: the index whose run line was read last, from 1
+    try:
+        with open(log, "rb") as fh:
+            fh.seek(begin)
+            for line in fh:
+                whole = line.rstrip(b"\r\n")
+                if at < len(runs) and whole == runs[at]:
+                    at += 1
+                    continue
+                if at == 0 or not line.startswith(b"check-affected: ran "):
+                    continue
+                m = _RAN.match(whole.decode("utf-8", "replace"))
+                if m and (int(m[1]), int(m[2]), m[3]) == (at, len(names), names[at - 1]):
+                    got[at] = {"name": m[3], "seconds": float(m[4]), "exit": int(m[5])}
+    except OSError:
+        return None
+    return [got[i] for i in sorted(got)]
+
+
 class Selection:
     """What one check of the commit `sha` covers, with main at `main`, by `since` or `over`'s
     answer now: `need`, the components that asks for; `first`, those `make check` selects itself;
@@ -1014,7 +1072,7 @@ class Selection:
         self.repo, self.sha = repo, sha
         self.base, self.why, self.own = over(repo, sha, main) if since is None else since
         self.fault, self.need, self.first, self.done, self.folders = "", None, [], [], {}
-        self.log = self.begin = None
+        self.log = self.begin = self.timed = None
         if sha is None:
             return
         try:
@@ -1043,6 +1101,16 @@ class Selection:
             self.log = str(path.parent / "log")
             self.begin = log_size(self.log)
 
+    def times(self):
+        """Row 236: `component_seconds` and `not_reached`, those of `first` with no seconds, where
+        `make check` selected components itself and its log was read after it ended; {} else,
+        so that a cut run, a log not read and a check with no components add nothing."""
+        if self.need is None or not self.first or self.timed is None:
+            return {}
+        reached = {t["name"] for t in self.timed}
+        return {"component_seconds": list(self.timed),
+                "not_reached": [n for n in self.first if n not in reached]}
+
     def stopped(self):
         """The check was cut: what `make check` had completed, where that is not read yet."""
         self.done = self.done or completed(self.log, self.begin, self.first, CUT)
@@ -1054,6 +1122,7 @@ class Selection:
         if self.need is None:
             return code
         self.done = completed(self.log, self.begin, self.first, code)
+        self.timed = component_seconds(self.log, self.begin, self.first)
         if code != 0 or not self.own:
             return code
         if self.fault:
@@ -1413,12 +1482,133 @@ def kept_for_run(root, tree):
         return None, "the look failed: %s" % err
 
 
+SCREEN_FAILED = "the settle screen failed, and the landing screens again"
+SCREEN_LIMIT = 120          # review 1, F1: the screen's settle, in seconds, scaled by nothing
+
+# The screen's child: the landing's own `require_settle`, of the runner this process imports,
+# on the settle.py the parent named; one JSON line on stdout, what it answered.
+_SCREEN_CHILD = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from agentik_runner import land
+script, repo, tip, base = sys.argv[2:6]
+land.settle_script = lambda: script
+try:
+    land.require_settle(repo, tip, base)
+    said = {"accept": True}
+except land.Red as red:
+    said = {"step": red.step, "code": red.code, "note": red.note or ""}
+sys.stdout.write(json.dumps(said) + "\\n")
+"""
+
+
+class ScreenError(Exception):
+    """The screen's own error, which refuses nothing: its words."""
+
+
+def screen_require(repo, tip, base, limit=None):
+    """n914 and review 1's F1: `agentik_runner.land.require_settle(repo, tip, base)`, the
+    landing's own function on settle.py beside the runner, run in a child of its own process
+    group, so that one past `limit` seconds (`SCREEN_LIMIT`) is ended with its children. None
+    where settle accepts; the landing's `Red` as `require_settle` raises it; `ScreenError` where
+    the child ran past the limit or gave no answer. The landing's own settle is unbounded as
+    before; this bound is the screen's alone."""
+    import json
+    import subprocess
+    import sys
+    limit = SCREEN_LIMIT if limit is None else limit
+    script = _runner.settle_script()
+    if not script:
+        raise ScreenError("no settle.py beside the runner")
+    lib = os.path.dirname(os.path.dirname(os.path.abspath(_runner.__file__)))
+    err = sys.stderr
+    try:
+        err.fileno()
+    except (AttributeError, OSError, ValueError):
+        err = sys.__stderr__      # settle's stderr needs a descriptor; a caller's capture has none
+    if err is not None:
+        err.flush()
+    p = subprocess.Popen((sys.executable or "/usr/bin/python3", "-I", "-c", _SCREEN_CHILD, lib,
+                          script, repo, tip, base), cwd=repo, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=err or subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+    try:
+        out, _ = p.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        _end_group(p)
+        raise ScreenError("settle ran past %s s, so it and its children were ended" % limit)
+    except BaseException:
+        _end_group(p)
+        raise
+    try:
+        said = json.loads(out.decode("utf-8", "replace").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        said = None
+    if not isinstance(said, dict):
+        raise ScreenError("the screen's child exit %s gave no answer" % p.returncode)
+    if said.get("accept") is True:
+        return None
+    raise Red(str(said.get("step")), int(said.get("code") or 0), str(said.get("note") or ""))
+
+
+def _end_group(p):
+    """The screen's child and every process of its group, ended and reaped."""
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    if p.stdout is not None:
+        p.stdout.close()
+    p.wait()
+
+
+def settle_screen(repo, head, main):
+    """n914: the landing's settle on `<main>..<head>` in `repo`, by the landing's own function
+    (`screen_require`, bounded), which starts settle.py beside the runner and git; nothing of
+    the branch's own code. None where it accepts; the landing's `Red` where settle refuses
+    (exit 1); else the words of the screen's own error, which refuses nothing, a settle past
+    `SCREEN_LIMIT` among them."""
+    try:
+        screen_require(repo, head, main)
+    except Red as red:
+        if red.step == "settle" and red.code == 1:
+            raise
+        said = " | ".join(ln for ln in (red.note or "").splitlines() if ln.strip())
+        return "%s exit %d: %s" % (red.step, red.code, said[:400] or "no words")
+    except ScreenError as err:
+        return str(err)
+    except Exception as err:                            # noqa: BLE001 - the landing screens
+        return "%s: %s" % (type(err).__name__, err)
+    return None
+
+
+def check_screen(tree):
+    """n914, `gate run <worktree> --check`: None where the landing's screen does not apply, a
+    detached head, the branch `main`, a head that is main's commit, no main or head that can be
+    read, or no settle.py beside the runner; else `settle_screen` on main's commit and the head,
+    its `Red` raised where settle refuses."""
+    from . import gate
+    real = os.path.realpath(tree)
+    branch = gate._branch(real)
+    if not branch or branch == "main" or _runner.settle_script() is None:
+        return None
+    head, main = _rev(real, "HEAD^{commit}"), _rev(real, MAIN + "^{commit}")
+    if head is None or main is None or head == main:
+        return None
+    return settle_screen(real, head, main)
+
+
 def dry_check(root, repo, tree, branch, given, head, fresh, stamp):
     """R6: the line that says which check the landing would take; it claims no more than it
-    read."""
+    read. First, as the landing does, the settle screen of `<main>..<head>` (n914): a refusal is
+    the landing's red; an error of the screen is a note, and the line follows."""
+    code, ours = read(repo, "rev-parse", "--verify", "-q", MAIN + "^{commit}")
+    if code == 0 and _runner.settle_script() is not None:
+        why = settle_screen(repo, head, ours)
+        if why:
+            note("settle: %s: %s" % (SCREEN_FAILED, why))
     if fresh:
         return "check: would run its own (--fresh)"
-    code, ours = read(repo, "rev-parse", "--verify", "-q", MAIN + "^{commit}")
     if code != 0:
         return "check: would run its own (cannot read %s)" % MAIN
     if stamp and read(repo, "merge-base", "--is-ancestor", ours, head)[0] != 0:

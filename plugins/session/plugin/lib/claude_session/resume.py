@@ -30,9 +30,16 @@ def _offline_env():
     return env
 
 
+def _argv(folder, args) -> list:
+    """D1's settings (row s1-git-embedded-bare-repository): git refuses a planted folder of a
+    repository's shape (way W1); `_offline_env` already holds no `GIT_*` of the caller's."""
+    from agentik_core import gitguard
+    return gitguard.git_argv(folder, args)
+
+
 def _git(cwd, *args) -> str:
     try:
-        return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE, env=_offline_env(),
+        return subprocess.check_output(_argv(None, args), cwd=cwd, stderr=subprocess.PIPE, env=_offline_env(),
                                        timeout=5).decode().rstrip("\n")
     except subprocess.SubprocessError as e:
         raise ValueError("cannot verify the committed charter. Check repository history") from e
@@ -169,7 +176,7 @@ def _tracking(repo, target):
     if not tip or not candidate:
         return evidence
     try:
-        p = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", candidate, tip],
+        p = subprocess.run(_argv(repo, ["merge-base", "--is-ancestor", candidate, tip]),
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=3, env=_offline_env())
         if p.returncode in (0, 1):
@@ -198,7 +205,7 @@ def _gate_snapshot(record):
 def _checkout_head(repo):
     try:
         sha, ref = subprocess.check_output(
-            ["git", "-C", repo, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD"],
+            _argv(repo, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]),
             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
             env=_offline_env(), timeout=3).removesuffix("\n").split("\n")
         branch = gate._branch_name(ref)

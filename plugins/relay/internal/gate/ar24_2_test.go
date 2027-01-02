@@ -10,10 +10,11 @@ import (
 
 	"github.com/agentik-dev/agentik-relay/internal/night"
 	"github.com/agentik-dev/agentik-relay/internal/relay"
+	"github.com/agentik-dev/agentik-relay/internal/testport"
 )
 
 // TestAR24_2_WildcardAndGowork is ADV14-3 and -4 (review test 3): while
-// the account's lock is held (a free port of 49152 or above), a `:P`,
+// the account's lock is held (a free port of 10000 to 19999), a `:P`,
 // `0.0.0.0:P` or `[::]:P` listener fails to bind; and a go.work above
 // the fresh clone (a sitting's ~/go.work naming a dir that is not there)
 // changes no gate line's exit: `go test ./...` there is green, GOWORK=off.
@@ -21,14 +22,9 @@ func TestAR24_2_WildcardAndGowork(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("no go")
 	}
-	port := 0
-	for port < 49152 {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		port = l.Addr().(*net.TCPAddr).Port
-		l.Close()
+	port, err := testport.Free()
+	if err != nil {
+		t.Fatal(err)
 	}
 	old := night.LockPort
 	t.Cleanup(func() { night.LockPort = old })

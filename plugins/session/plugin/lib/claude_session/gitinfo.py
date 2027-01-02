@@ -53,12 +53,21 @@ def run_git(argv, *, timeout=None, grace=None, **kwargs) -> subprocess.Completed
     return subprocess.CompletedProcess(argv, p.returncode, out, err)
 
 
+def _start(workdir: str, args) -> tuple[list, dict]:
+    """The argv and environment of a read in a session's folder (row s1-git-embedded-bare-
+    repository, D1): `safe.bareRepository=explicit` has git refuse a bare repository's shape
+    that git would enter by the folder (way W1), so that the planted config of that folder runs
+    none of its programs; `_status` and `path_state` read the refusal as unknown. This closes
+    W1 alone: a nested `.git` folder is read as a checkout and its config is trusted (slice 3,
+    D2), and a `.git` file rewritten to name a planted folder (way W2) is not closed either."""
+    from agentik_core import gitguard     # the hook's bundle; never at the module's import
+    return gitguard.git_argv(workdir, args), gitguard.git_env()
+
+
 def _git(workdir: str, *args: str) -> tuple[int, str]:
     try:
-        p = run_git(
-            ["git", "-C", workdir, *args],
-            capture_output=True, text=True,
-        )
+        argv, env = _start(workdir, args)
+        p = run_git(argv, env=env, capture_output=True, text=True)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return 127, ""
     return p.returncode, p.stdout
@@ -108,8 +117,8 @@ class Baseline:
 def _run(workdir: str, *args: str, stdin: bytes | None = None) -> tuple[int, bytes, bytes]:
     """(rc, stdout, stderr); rc 127 when git is missing or outlives _TIMEOUT."""
     try:
-        p = subprocess.run(["git", "-C", workdir, *args], input=stdin,
-                           capture_output=True, timeout=_TIMEOUT)
+        argv, env = _start(workdir, args)
+        p = subprocess.run(argv, input=stdin, env=env, capture_output=True, timeout=_TIMEOUT)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return 127, b"", b""
     return p.returncode, p.stdout, p.stderr
@@ -150,6 +159,8 @@ def _status(workdir: str):
     rc, out, err = _run(workdir, "status", "--porcelain=v2", "--branch", "-z",
                         "--untracked-files=all")
     if rc != 0:
+        # git's `safe.bareRepository` refusal is unknown, never "no checkout": a guard that
+        # reads no checkout as nothing to check would pass the folder (review 14, F1).
         return _NOT_A_REPO if rc == 128 and b"not a git repository" in err else None
     head = branch = None
     paths: list[str] = []
@@ -200,6 +211,8 @@ def path_state(path: str):
     rc, out, err = _run(d, "status", "--porcelain", "--untracked-files=all", "--",
                         ":(literal)" + name)
     if rc != 0:
+        # git's `safe.bareRepository` refusal is unknown, never "no checkout": a guard that
+        # reads no checkout as nothing to check would pass the folder (review 14, F1).
         return _NOT_A_REPO if rc == 128 and b"not a git repository" in err else None
     line = out.decode("utf-8", "surrogateescape").split("\n", 1)[0]
     return line[:2] if line else ""
@@ -225,10 +238,8 @@ def _untracked(workdir: str) -> list[str]:
     --untracked-files=all lists the files inside new directories.
     """
     try:
-        p = subprocess.run(
-            ["git", "-C", workdir, "status", "--porcelain", "-z", "--untracked-files=all"],
-            capture_output=True, timeout=_TIMEOUT,
-        )
+        argv, env = _start(workdir, ("status", "--porcelain", "-z", "--untracked-files=all"))
+        p = subprocess.run(argv, env=env, capture_output=True, timeout=_TIMEOUT)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return []
     out: list[str] = []

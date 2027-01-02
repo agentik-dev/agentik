@@ -882,6 +882,14 @@ signal.pause()
             for words in named + none:
                 with self.subTest(host=host, words=words):
                     self.assertEqual(session_loop._names_no_work(words, host), words in none)
+        # Auggie's `--session LOG` opens a conversation; agy has no such option.
+        for words in (["--session=/log"], ["--model", "m", "--session=/log"], ["--session", "/log"]):
+            with self.subTest(words=words):
+                self.assertFalse(session_loop._names_no_work(words, "auggie"))
+        self.assertTrue(session_loop._names_no_work(["--session=/log"], "agy"))
+        self.assertFalse(session_loop._names_no_work(["--session", "/log"], "agy"))
+        for host in ("agy", "auggie"):
+            self.assertTrue(session_loop._names_no_work(["--model", "--session=/log"], host))
 
     def test_start_prompt_is_sent_once_over_a_handover_and_not_headless(self):
         self.set_plan([{"cid": "conv-a", "successor": "conv-b"}, {"cid": "conv-b"}])

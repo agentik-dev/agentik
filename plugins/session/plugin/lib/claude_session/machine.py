@@ -698,16 +698,19 @@ def parse_worktrees(text) -> list:
     return out
 
 
-GIT_READ = ("--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+GIT_READ = ("--no-optional-locks",)
 GIT_STATUS = ("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
 
 
 def _git(probe, folder, *args):
     """One git read as the gate's dirt read runs it (`gate._dirty`, `land.STATUS`): no
     optional lock, so the index is not rewritten; no fsmonitor and no hook, so the repo's
-    config runs no command; no `GIT_*` from the caller, so the read is of `folder`."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    return probe.run(["git", "-C", folder, *GIT_READ, *args], env=env)
+    config runs no command; no `GIT_*` from the caller, so the read is of `folder`. D1's settings
+    (`gitguard.git_argv`): git refuses a planted folder of a repository's shape (way W1)."""
+    from agentik_core import gitguard
+    env = dict({k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+               GIT_NO_LAZY_FETCH="1")                       # git 2.44; an older git ignores it
+    return probe.run(gitguard.git_argv(folder, [*GIT_READ, *args]), env=env)
 
 
 def _under(path, top):

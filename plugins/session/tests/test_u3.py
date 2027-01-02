@@ -72,10 +72,10 @@ def test_a2_the_line_runs_outside_the_row_tree_and_the_tree_goes(box):
 def test_a3_a_sha_git_cannot_check_out_is_red_stage(box, monkeypatch):
     real_git = unattended._git
 
-    def no_sha(cwd, *args):
+    def no_sha(cwd, *args, **kw):
         if args[:3] == ("worktree", "add", "--detach"):
             args = (*args[:-1], "0" * 40)
-        return real_git(cwd, *args)
+        return real_git(cwd, *args, **kw)
     monkeypatch.setattr(unattended, "_git", no_sha)
     _packet(box, "green-row", "`true` exits 0")
     box.go([{"stream": "green.jsonl", "commit": True}], ["green-row"])

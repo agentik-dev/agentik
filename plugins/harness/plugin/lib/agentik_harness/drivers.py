@@ -41,7 +41,7 @@ __all__ = [
 DRIVERS = ("claude", "auggie", "agy", "codex")
 ROLES = ("driver", "worker", "service")
 VARS = ("AGENTIK_DRIVER", "AGENTIK_SESSION_ID", "AGENTIK_ROLE")
-AUGGIE_EVENTS = ("SessionStart", "PromptSubmit", "Stop", "PreToolUse")
+AUGGIE_EVENTS = ("SessionStart", "PromptSubmit", "Stop", "PreToolUse", "PostToolUse")
 # The prompt's event as Auggie runs it, and the name `sync` registered before, which Auggie never
 # runs: a settings file keeps that entry until its next `sync`, so the hook takes both as one event.
 AUGGIE_PROMPT_EVENTS = ("PromptSubmit", "UserPromptSubmit")
@@ -297,7 +297,7 @@ def _harness_group(launcher, event):
             "timeout": PRE_TOOL_TIMEOUT_SEC * 1000 if event == "PreToolUse" else 8000,
         }
     ]
-    if event == "PreToolUse":
+    if event in ("PreToolUse", "PostToolUse"):
         return {"matcher": ".*", "hooks": hooks}
     return {"hooks": hooks}
 

@@ -206,6 +206,8 @@ BUDGET_PASS = 600.0                     # an entry held this long by the budget 
 HOLD_MAX = 1200                         # a guard's hold of one entry, at most (B4)
 GUARDS = ("load", "pressure", "disk")
 GRANT_ENV = ("AGENTIK_CPUS", "AGENTIK_MEM_MB", "GOMAXPROCS")   # B5; no digest counts them
+TIME_FACTOR = "AGENTIK_TEST_TIME_FACTOR"    # a test's own bounds, lengthened (row 236)
+FACTOR_CALM, FACTOR_LOADED = 3, 4       # the gate's factor at or under the ceiling, and over it
 HOLDS = "holds.json"                    # the runner's word on what holds each entry, since when
 FLAKE, NOT_RERUN = "load", "load, not rerun"
 GROUP_LOOKS, GROUP_LOOK = 40, 0.05      # the looks for a job's group to be gone, and between them
@@ -2173,6 +2175,8 @@ def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
         else:
             result.update({"flake": FLAKE, "rerun": rerun["id"]})
     result.update(_marks(e))
+    if isinstance(e.get("time_factor"), dict):       # row 236, item 1: the factor and the load
+        result["time_factor"] = e["time_factor"]
     _target_read(fx, e)                               # the last git call before the result
     _write_private(result_path(root, gid), json.dumps(result, indent=1) + "\n")
     if flake:                                         # its line waits for the rerun's (F3)
@@ -2651,6 +2655,58 @@ def grant_env(e: dict) -> dict:
     return env
 
 
+def factor_of(text) -> float | None:
+    """The test time factor `text` gives, as the tests' `_timing.scaled` reads it: a number of
+    at least 1, not infinite; None where `scaled` would not take it and uses its default."""
+    try:
+        factor = float(text)
+    except (TypeError, ValueError):
+        return None
+    return factor if 1 <= factor < float("inf") else None
+
+
+def factor_compared(text) -> bool:
+    """Review 1, F4: whether a test time factor sets two checks apart, one over
+    `FACTOR_LOADED`, since some tests assert a bound the factor lengthens; a factor at most it,
+    or one that reads as the default, proves the same as the landing's own."""
+    factor = factor_of(text)
+    return factor is not None and factor > FACTOR_LOADED
+
+
+def time_factor(e: dict, ceiling) -> dict | None:
+    """Row 236, item 1: the test time factor of a check's job (`_check_like`), read at its
+    start: the one its caller set, which stands, else `FACTOR_CALM` where the judged load
+    (`e["load_judged"]`) is at or under `ceiling` and `FACTOR_LOADED` over it or where the
+    load was not read. A typed value that `factor_of` does not take, as `_timing.scaled` would
+    not, counts as unset (review 1, F3), and `typed` holds it. {"value", "load", "ceiling",
+    "set"[, "typed"]}, `set` "caller" or "gate"; None
+    for any other job, which gets no factor. The factor lengthens a test's own time bounds,
+    which some tests assert, so a proof compares one over `FACTOR_LOADED` (`land.env_digest`,
+    `factor_compared`)."""
+    if not _check_like(e.get("command")):
+        return None
+    judged = e.get("load_judged") if _number(e.get("load_judged")) else None
+    top = ceiling if _number(ceiling) else None
+    held = e.get("env") if isinstance(e.get("env"), dict) else {}
+    typed = held.get(TIME_FACTOR)
+    if isinstance(typed, str) and factor_of(typed) is not None:
+        return {"value": typed, "load": judged, "ceiling": top, "set": "caller"}
+    calm = judged is not None and top is not None and judged <= top
+    tf = {"value": FACTOR_CALM if calm else FACTOR_LOADED, "load": judged, "ceiling": top,
+          "set": "gate"}
+    if isinstance(typed, str):
+        tf["typed"] = typed
+    return tf
+
+
+def _factor_line(tf: dict) -> str:
+    """The job log's line of `time_factor`'s answer."""
+    load = "not read" if tf["load"] is None else tf["load"]
+    typed = f"; the typed {tf['typed'][:40]!r} was not a factor" if "typed" in tf else ""
+    return (f"{TIME_FACTOR}={tf['value']}, set by the {tf['set']}: judged load {load}, "
+            f"ceiling {tf['ceiling']}{typed}")
+
+
 def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
     """Spawn one entry into the set. Its id goes to runner.json first, its `pgid` null until
     the spawn answers, so a runner that dies in between leaves the entry named and the next
@@ -2692,11 +2748,19 @@ def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
     started = fx.now()
     q = e.get("queued")
     e["waited"] = round(max(0.0, started - q), 1) if _number(q) and _number(started) else None
+    ceiling = _ceiling(cfg, fx)
+    tf = time_factor(e, ceiling)                                          # row 236, item 1
+    env = grant_env(e)
+    if tf is not None:
+        e["time_factor"] = tf
+        env[TIME_FACTOR] = str(tf["value"])
     with _open_log(d / "log") as log:
         log.write(f"gate {gid}: {e['repo']}: {shlex.join(e['command'])}\n".encode())
+        if tf is not None:
+            log.write(f"gate {gid}: {_factor_line(tf)}\n".encode())
         log.flush()
         try:
-            p = fx.popen(e["command"], cwd=commit[2] if commit else e["repo"], env=grant_env(e),
+            p = fx.popen(e["command"], cwd=commit[2] if commit else e["repo"], env=env,
                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                          start_new_session=True, close_fds=True)
         except (OSError, ValueError, subprocess.SubprocessError) as err:
@@ -2708,7 +2772,7 @@ def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
         return
     # hw5 F3: what a flake's second test reads, kept on the entry in memory: the ceiling at
     # the start, and every job that ran beside it, at its start or after.
-    e["ceiling"] = _ceiling(cfg, fx)
+    e["ceiling"] = ceiling
     e["alongside"] = list(e["beside"])
     for c in s.running:
         c.e.setdefault("alongside", []).append(gid)
@@ -3595,12 +3659,31 @@ def show(root, gid: str) -> dict | None:
     e = None if r is not None else _load(_queue(root) / f"{gid}.json")
     if e is None:
         r = r or _load(result_path(root, gid))              # it ended between the two reads
-        return None if r is None else {k: v for k, v in r.items() if k != "env"}
+        if r is None:
+            return None
+        return {**{k: v for k, v in r.items() if k != "env"}, **_check_times(root, gid, r)}
     env, repo = e.get("env"), e.get("repo")
     return {**{k: v for k, v in e.items() if k not in ("env", "withheld")},
             "env_names": sorted(env) if isinstance(env, dict) else [],
             "withheld": _withheld_names(e),
             "head": _head(repo) if isinstance(repo, str) and os.path.isabs(repo) else None}
+
+
+def _check_times(root, gid: str, result: dict) -> dict:
+    """Row 236: a done check's `component_seconds`, the longest first, and `not_reached`, from
+    its record beside the result; {} for a cut run, no record, an older one, or one not of
+    that form."""
+    from . import land
+    rec = _load(entry_dir(root, gid) / land.CHECK_FILE)
+    if result.get("cut") is not None or not isinstance(rec, dict) or rec.get("cut") is not None:
+        return {}
+    times, left = rec.get("component_seconds"), rec.get("not_reached")
+    if not isinstance(times, list) or not isinstance(left, list) or not all(
+            isinstance(t, dict) and isinstance(t.get("name"), str)
+            and isinstance(t.get("seconds"), (int, float)) for t in times):
+        return {}
+    return {"component_seconds": sorted(times, key=lambda t: -t["seconds"]),
+            "not_reached": [n for n in left if isinstance(n, str)]}
 
 
 def _wait_text(why) -> str | None:

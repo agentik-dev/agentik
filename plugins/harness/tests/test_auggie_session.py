@@ -119,7 +119,7 @@ class AuggieSessionTest(HarnessBase):
         self.assertIsNone(_auggie_log_tokens(os.getcwd(), sid, os.environ))
         self.write(str(log), "bad log")
         self.assertIsNone(_auggie_log_tokens(os.getcwd(), sid, os.environ))
-        self.write(str(log), _auggie_host.line(200) + _auggie_host.line(139999))
+        self.write(str(log), _auggie_host.line(200) + _auggie_host.line(179999))
         for invalid in (".hidden", "bad..id", "../escape", "sub/file", "x" * 129):
             with self.subTest(invalid=invalid), mock.patch("os.open") as opened:
                 self.assertIsNone(_auggie_log_tokens(os.getcwd(), invalid, os.environ))
@@ -127,11 +127,11 @@ class AuggieSessionTest(HarnessBase):
         adapter = AuggieAdapter([])
         sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
         adapter.prepare(sup)
-        result = handle_auggie_hook_event("Stop", _auggie_host.payload(os.getcwd(), sid),
+        result = handle_auggie_hook_event("PostToolUse", _auggie_host.payload(os.getcwd(), sid),
                                           sup.child_env())
-        self.assertEqual(result["hookSpecificOutput"]["decision"], "block")
+        self.assertIn("respawn --handover", result["hookSpecificOutput"]["additionalContext"])
 
-    def test_busy_stops_delay_request_and_termination(self):
+    def test_busy_stops_delay_termination(self):
         adapter = self.bound()
         busy = [dict(agent_state=state) for state in
                 ("working", "tool_use", "reviewing", "initializing", "error")]
@@ -139,7 +139,7 @@ class AuggieSessionTest(HarnessBase):
                      "tool_confirmation_pending", "continuationActive", "pending_tool_calls",
                      "running_tools")])
 
-        _auggie_host.write_log(self.home, self.repo, 139999, "parent")
+        _auggie_host.write_log(self.home, self.repo, 179999, "parent")
 
         def stop(**fields):
             return handle_auggie_hook_event("Stop", _auggie_host.payload(self.repo, "parent", **fields))
@@ -148,8 +148,7 @@ class AuggieSessionTest(HarnessBase):
             with self.subTest(fields=fields):
                 self.assertNotIn("hookSpecificOutput", stop(**fields))
                 self.assertNotIn("handover_requested", adapter.successor(os.environ)[2])
-        self.assertEqual(stop(agent_state="idle")["hookSpecificOutput"]["decision"], "block")
-        self.assertIn("already requested", stop()["systemMessage"])
+        self.assertNotIn("hookSpecificOutput", stop(agent_state="idle"))
         self.assertEqual(self.run_cli("respawn", "--handover", "handover.md")[0], 0)
 
         sup = SessionSupervisor([], adapter=adapter, auto_rotate=True, quiet_seconds=0)
@@ -167,47 +166,6 @@ class AuggieSessionTest(HarnessBase):
         self.assertEqual(sup.wait_child(), (0, True))
         sup.terminate_child.assert_called_once_with()
         self.assertEqual(list(events), [])
-
-    def test_interactive_opt_out_keeps_auggie_stop_manual(self):
-        self.bound()
-        _auggie_host.write_log(self.home, self.repo, 139999, "parent")
-        payload = _auggie_host.payload(self.repo, "parent")
-        for setting in ("off", "on"):
-            self.write(os.path.join(self.repo, ".agentik", "config.yaml"),
-                       "context:\n  auto_handover_interactive: %s\n" % setting)
-            reply = handle_auggie_hook_event("PromptSubmit", payload)
-            notice = reply["hookSpecificOutput"]["additionalContext"]
-            stop = handle_auggie_hook_event("Stop", payload)
-            if setting == "off":
-                self.assertIn("automatic handover is off", notice)
-                self.assertIn("manually", notice)
-                self.assertNotIn("run agentik harness respawn", notice)
-                self.assertNotIn("hookSpecificOutput", stop)
-            else:
-                self.assertIn("run agentik harness respawn --handover FILE", notice)
-                self.assertEqual(stop["hookSpecificOutput"]["decision"], "block")
-
-    def test_stop_latch_and_no_supervisor(self):
-        adapter = AuggieAdapter([])
-        sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
-        adapter.prepare(sup)
-        env = sup.child_env()
-        _auggie_host.write_log(self.home, self.repo, 139999)
-        payload = _auggie_host.payload(self.repo)
-
-        def stop(**kwargs):
-            return handle_auggie_hook_event("Stop", dict(payload, **kwargs), env)
-        self.assertNotIn("hookSpecificOutput", handle_auggie_hook_event("Stop", payload))
-        self.assertNotIn("hookSpecificOutput", stop(running_subagents=1))
-        block = stop()["hookSpecificOutput"]
-        self.assertEqual(block["decision"], "block")
-        self.assertIn("respawn --handover", block["reason"])
-        self.assertIn("Wait for the next user request.", block["reason"])
-        self.assertNotIn("--done", block["reason"])
-        self.assertEqual(adapter.successor(env)[2]["handover_requested"], 1)
-        second = stop()
-        self.assertNotIn("hookSpecificOutput", second)
-        self.assertIn("already requested", second["systemMessage"])
 
     def test_chartered_no_handover_and_passthrough(self):
         self.fake(FAKE)
@@ -237,6 +195,8 @@ class AuggieSessionTest(HarnessBase):
             ([], ["--", "mine"], ["--", "mine"]),
             ([], ["--resume", "one"], ["--resume", "one"]),
             ([], ["-c"], ["-c"]),
+            ([], ["--session=/log"], ["--session=/log"]),
+            ([], ["--session", "/log"], ["--session", "/log"]),
         ]
         for options, own, want in cases:
             with self.subTest(options=options, own=own):
@@ -360,7 +320,7 @@ class AuggieSessionTest(HarnessBase):
         self.assertIn("Auggie's prompt event is PromptSubmit", " ".join(out.split()))
 
     def test_a_reply_names_the_event_that_the_host_sent(self):
-        _auggie_host.write_log(self.home, self.repo, 139999)
+        _auggie_host.write_log(self.home, self.repo, 179999)
         for event, field, named in (("PromptSubmit", None, "PromptSubmit"),
                                     ("UserPromptSubmit", None, "UserPromptSubmit"),
                                     ("PromptSubmit", "PromptSubmit", "PromptSubmit"),

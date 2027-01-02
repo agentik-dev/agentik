@@ -11,6 +11,9 @@ Auggie (`--host auggie`, `settings.json` hook contract):
 - `SessionStart`, `PromptSubmit`, and `Stop` render the unified single-line status
   bar into top-level `systemMessage` (shown directly to the user in zero model tokens),
   appending `hookSpecificOutput.additionalContext` only at `CHECKPOINT` or `RESPAWN`.
+  In a supervised session with automatic handover on, the next `PostToolUse` asks for the handover
+  too, once. Where `context.auggie_reopen_idle` is on as well, `RESPAWN` is said there alone; where it
+  is off, each later prompt repeats the request. A `Stop` blocks nothing, since Auggie ignores that.
   `UserPromptSubmit`, the name an older `sync` registered, is taken as `PromptSubmit`.
 - `PreToolUse` blocks edit-gated paths (`DECISIONS.md`, `CLAUDE.md`, `AGENTS.md`) and
   configured `command_guards`.
@@ -1269,6 +1272,41 @@ def _handle_stop(payload, env=None):
     return {"decision": "continue", "reason": reason}
 
 
+def _auggie_tool_refusal(payload, cwd, env):
+    """Why the edit gates or the command guards refuse this call, or None."""
+    tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    tname = str(payload.get("tool_name") or tool.get("name") or "").lower()
+    tinput = (
+        payload.get("tool_input")
+        if isinstance(payload.get("tool_input"), dict)
+        else (tool.get("args") if isinstance(tool.get("args"), dict) else {})
+    )
+    if any(k in tname for k in ("write", "edit", "save", "str-replace", "create")):
+        target = (
+            tinput.get("path")
+            or tinput.get("file_path")
+            or tinput.get("Path")
+            or tinput.get("TargetFile")
+        )
+        if target and env.get("AGENTIK_ALLOW_GATED_EDIT") != "1":
+            gated, gfile = is_gated_path(target, cwd=cwd)
+            if gated:
+                why = (
+                    "%s is protected by %s; update DECISIONS.md through `agentik decisions` "
+                    "and regenerate via `agentik harness render` rather than editing directly."
+                    % (os.path.basename(str(target)), gfile)
+                )
+                return why
+    if tname in ("bash", "launch-process", "run_command", "shell"):
+        cmd_line = str(
+            tinput.get("command") or tinput.get("CommandLine") or ""
+        )
+        why = _check_command_guards(cmd_line, cwd, env=env)
+        if why:
+            return why
+    return None
+
+
 def handle_auggie_hook_event(event, payload, env=None):
     """Handle Auggie (`settings.json`) lifecycle events and emit the single-line status bar."""
     env = os.environ if env is None else env
@@ -1283,52 +1321,34 @@ def handle_auggie_hook_event(event, payload, env=None):
 
     if event == "PreToolUse" and not cwd:
         return pretool.auggie_deny("Cannot check tool use without a working directory.")
-    if event == "PreToolUse" and env.get("AGENTIK_AUGGIE_LAUNCH"):
-        from .auggie_session import observe
-        observe(event, payload, _hook_contract("auggie", payload, env=env).session_id, None, env, cwd)
-
+    supervised = bool(env.get("AGENTIK_AUGGIE_LAUNCH"))
     if event == "PreToolUse":
-        tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-        tname = str(payload.get("tool_name") or tool.get("name") or "").lower()
-        tinput = (
-            payload.get("tool_input")
-            if isinstance(payload.get("tool_input"), dict)
-            else (tool.get("args") if isinstance(tool.get("args"), dict) else {})
-        )
-        if any(k in tname for k in ("write", "edit", "save", "str-replace", "create")):
-            target = (
-                tinput.get("path")
-                or tinput.get("file_path")
-                or tinput.get("Path")
-                or tinput.get("TargetFile")
-            )
-            if target and env.get("AGENTIK_ALLOW_GATED_EDIT") != "1":
-                gated, gfile = is_gated_path(target, cwd=cwd)
-                if gated:
-                    why = (
-                        "%s is protected by %s; update DECISIONS.md through `agentik decisions` "
-                        "and regenerate via `agentik harness render` rather than editing directly."
-                        % (os.path.basename(str(target)), gfile)
-                    )
-                    return pretool.auggie_deny(why)
-        if tname in ("bash", "launch-process", "run_command", "shell"):
-            cmd_line = str(
-                tinput.get("command") or tinput.get("CommandLine") or ""
-            )
-            why = _check_command_guards(cmd_line, cwd, env=env)
-            if why:
-                return pretool.auggie_deny(why)
+        why = _auggie_tool_refusal(payload, cwd, env)
+        if supervised:
+            from .auggie_session import observe
+            # No end is sent for a call that is denied here, so it opens none. The workspace is read
+            # as for the other events, since the record refuses an event from a second one.
+            workspace = _resolve_hook_workspace(payload, env=env, status=True, host="auggie")
+            observe(event, payload, _hook_contract("auggie", payload, env=env).session_id, None, env,
+                    workspace, denied=why is not None)
+        return {"continue": True} if why is None else pretool.auggie_deny(why)
+    if event == "PostToolUse" and not supervised:
         return {"continue": True}
 
-    if event in ("SessionStart", "PromptSubmit", "PreInvocation", "Stop"):
+    if event in ("SessionStart", "PromptSubmit", "PreInvocation", "Stop", "PostToolUse"):
         payload.setdefault("hook_event_name", event)
         line, reading = statusline_with_state(payload, color=True, host="auggie", env=env)
         contract = _hook_contract("auggie", payload, env=env)
         mark = reading["mark"]
-        opted_out = False
+        opted_out = at_a_tool_alone = False
         if mark == "RESPAWN":
             prefs, _ = preferences_or_defaults(cwd=cwd, env=env)
             opted_out = _handover_opted_out(prefs.get("context"), "auto_handover_interactive")
+            if supervised and not opted_out:
+                from .auggie_session import launch_state, reopens_idle
+                # The reopening stands behind a request that is not followed. Without it, prompts ask too.
+                at_a_tool_alone = reopens_idle(prefs.get("context")) and launch_state(
+                    payload, contract.session_id, reading["workspace"], env) is not None
         notice = ""
         if mark in ("CHECKPOINT", "RESPAWN") and event in ("SessionStart", "PromptSubmit"):
             tok_k = round(reading["tokens"] / 1000)
@@ -1340,6 +1360,8 @@ def handle_auggie_hook_event(event, payload, env=None):
                     "with ## Next act and use agentik harness respawn --handover FILE."
                     % (tok_k, ceil_k)
                 )
+            elif at_a_tool_alone:
+                notice = ""
             elif mark == "RESPAWN":
                 notice = (
                     "Agentik context meter reached RESPAWN (%dk/%dk tokens). "
@@ -1354,15 +1376,12 @@ def handle_auggie_hook_event(event, payload, env=None):
                     "Finish the current unit cleanly and prepare handover before %dk."
                     % (tok_k, ceil_k, round(reading["ceiling"] * reading["respawn_pct"] / 1000))
                 )
-        resp = {"systemMessage": line, "continue": True}
-        if env.get("AGENTIK_AUGGIE_LAUNCH"):
+        resp = {"continue": True} if event == "PostToolUse" else {"systemMessage": line, "continue": True}
+        if supervised:
             from .auggie_session import observe
             # Still observe idle and pending approvals when automatic handover is disabled.
-            extra = observe(event, payload, contract.session_id, None if opted_out else mark,
-                            env, reading["workspace"])
-            if "systemMessage" in extra:
-                extra["systemMessage"] = line + " · " + extra["systemMessage"]
-            resp.update(extra)
+            resp.update(observe(event, payload, contract.session_id, None if opted_out else mark,
+                                env, reading["workspace"]))
         if notice:
             resp["hookSpecificOutput"] = {
                 "hookEventName": sent,

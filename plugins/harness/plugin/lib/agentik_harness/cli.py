@@ -522,7 +522,9 @@ def build_parser():
             "after a 315K RESPAWN handover (/exit, --auto-rotate, or --exec). On Claude Code, "
             "delegates to `agentik-session run` or `claude`; on Auggie, runs `auggie`. "
             "For automatic handoffs, use agentik session run --host agy or "
-            "agentik session run --host auggie."
+            "agentik session run --host auggie. With context.auggie_reopen_idle on (off by default), an "
+            "idle Auggie session at RESPAWN is reopened once in the same conversation with the "
+            "request for its handover."
         ),
     )
     _add_driver_flag(
@@ -558,6 +560,9 @@ def build_parser():
     )
     p_sess.add_argument("--handover", "--charter", metavar="FILE",
                         help="start fresh Auggie work from a handover's Next act")
+    p_sess.add_argument("--reopen", metavar="CONVERSATION",
+                        help="supervise this Auggie conversation again, with the request for its handover "
+                             "as its first prompt (requires --host auggie)")
     p_sess.add_argument("--session-style", help=argparse.SUPPRESS)
     p_sess.add_argument("--auto-rotate", action="store_true",
                         help="also switch hands-free after the handover sits idle (default: "
@@ -804,7 +809,7 @@ def _insert_passthrough_separator(argv):
     """
     sess_own = (
         {"--auto-rotate", "--headless", "--exec", "--harness-help", "--park", "-h", "--help"},
-        {"--driver", "--host", "--session-style", "--handover", "--charter", "--quiet-seconds", "--max-rotations", "--agy", "--profile", "-m", "--model", "-i", "--prompt"},
+        {"--driver", "--host", "--session-style", "--handover", "--reopen", "--charter", "--quiet-seconds", "--max-rotations", "--agy", "--profile", "-m", "--model", "-i", "--prompt"},
     )
     own = {
         "session": sess_own,

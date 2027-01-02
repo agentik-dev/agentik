@@ -1,4 +1,5 @@
-"""Git selection from independent registration or for a store identity read.
+"""The one git start's arguments and environment (design D1), and git selection from
+independent registration or for a store identity read.
 
 The store's identity lookup has no independently registered common directory.
 It keeps Git's checkout discovery, including separate metadata and linked worktrees.
@@ -15,6 +16,49 @@ GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FI
                      "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
                      "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_ATTR_SOURCE")
 
+# Design D1 (b). `safe.bareRepository=explicit` has git refuse a folder of a repository's shape
+# found by discovery below a tree's top (way W1): no config of it is read. It does not refuse a
+# `.git` file that names a planted folder (way W2), which needs the registered top (slice 3).
+# The oldest git each needs: `-C` 1.8.5, `-c` 1.7.2, `safe.bareRepository` 2.38,
+# `core.fsmonitor=false` as a boolean 2.36, `core.hooksPath` 2.9, `commit.gpgSign` 2.0,
+# `log.showSignature` 2.10. An older git ignores a setting it does not know; it refuses a global
+# option it does not know (129), so no start passes one newer than 2.38: `--no-lazy-fetch` (2.44)
+# is the environment's `GIT_NO_LAZY_FETCH=1` instead (`git_env`), which an older git ignores.
+GIT_READ_SETTINGS = ("safe.bareRepository=explicit", "core.fsmonitor=false",
+                     "core.hooksPath=/dev/null", "commit.gpgSign=false", "log.showSignature=false")
+# A commit written for the owner keeps the owner's signing and hooks.
+GIT_OWNER_SETTINGS = ("safe.bareRepository=explicit", "core.fsmonitor=false",
+                      "log.showSignature=false")
+
+
+def git_argv(folder, args, owner=False):
+    """The argument list of one git start: `-C folder` unless it is None, then D1 (b)'s
+    settings, then `args`. `owner` is for a call that writes a commit for the owner.
+    Starts nothing, so each caller keeps its own timeout, output and failure policy."""
+    cmd = ["git"]
+    if folder is not None:
+        cmd += ["-C", os.fspath(folder)]
+    for setting in GIT_OWNER_SETTINGS if owner else GIT_READ_SETTINGS:
+        cmd += ["-c", setting]
+    cmd.extend(args)
+    return cmd
+
+
+def git_env(env=None, keep=(), owner=False):
+    """A copy of `env` (the process's where None) without `GIT_LOCATION_VARS`, but for the
+    names in `keep`, which the caller sets on purpose. A name outside the list is refused.
+    `GIT_NO_LAZY_FETCH=1` (git 2.44; an older git ignores it): a read asks no remote for a
+    missing object in a partial clone. `owner`, for a call that writes for the owner (the
+    commit, `worktree add`): it may fetch, as before, so the variable is the caller's own."""
+    stray = set(keep) - set(GIT_LOCATION_VARS)
+    if stray:
+        raise ValueError("not a git location variable: " + ", ".join(sorted(stray)))
+    base = os.environ if env is None else env
+    out = {k: v for k, v in base.items() if k not in GIT_LOCATION_VARS or k in keep}
+    if not owner:
+        out["GIT_NO_LAZY_FETCH"] = "1"
+    return out
+
 
 def _has(folder, name):
     """Count broken links too. Propagate errors reading the ancestor chain."""
@@ -28,6 +72,26 @@ def _has(folder, name):
 def _shape(folder):
     return _has(folder, "HEAD") and (
         _has(folder, "commondir") or _has(folder, "objects") and _has(folder, "refs"))
+
+
+def standalone_bare(folder):
+    """Whether a caller that names `folder` with `--git-dir` (design D4) names the bare
+    repository git itself would enter by the folder: its own shape, as `_shape` has it, with no
+    `.git` entry there (a folder, a file or a broken link), no `commondir`, owned by this user
+    (`--git-dir` passes over git's ownership check), and no checkout or repository above it, as
+    `identity_read` judges. False where any of it cannot be read: the folder is then not named,
+    and git refuses a planted one under `safe.bareRepository=explicit`."""
+    try:
+        real = os.path.realpath(folder)
+        if not _shape(real) or _has(real, ".git") or _has(real, "commondir"):
+            return False
+        source = os.lstat(real)
+        if source.st_uid != os.getuid():
+            return False
+        literal, enclosed = _context(folder, real, source)
+    except (OSError, ValueError):
+        return False
+    return not (literal or enclosed)
 
 
 class RegistrationRefused(Exception):
@@ -218,6 +282,8 @@ def identity_read(root, env, timeout):
     base = os.environ if env is None else env
     run_env = {k: v for k, v in base.items() if k not in GIT_LOCATION_VARS}
     run_env["LC_ALL"] = "C"
+    # A git before 2.44 refuses `--no-lazy-fetch` (129) and ignores the variable.
+    run_env["GIT_NO_LAZY_FETCH"] = "1"
     cwd = root
     expected = None
     selection = []
@@ -245,7 +311,7 @@ def identity_read(root, env, timeout):
         if expected is not None:
             # The checkout's own .git does not count as an enclosing repository.
             _, check_bare = _context(root, real, expected)
-    cmd = ["git", "--no-optional-locks", "-C", cwd, "--no-lazy-fetch",
+    cmd = ["git", "--no-optional-locks", "-C", cwd,
            "-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false",
            "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
            "-c", "log.showSignature=false", *selection, "rev-parse"]

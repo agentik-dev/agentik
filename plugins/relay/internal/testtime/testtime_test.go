@@ -42,7 +42,8 @@ func TestScaled(t *testing.T) {
 	}
 }
 
-// TestImportedByTestsAlone: no file of the binaries imports this package.
+// TestImportedByTestsAlone: no file of the binaries imports this package
+// or testport.
 func TestImportedByTestsAlone(t *testing.T) {
 	read := 0
 	err := filepath.WalkDir(filepath.Join("..", ".."), func(path string, d fs.DirEntry, err error) error {
@@ -56,8 +57,10 @@ func TestImportedByTestsAlone(t *testing.T) {
 		}
 		read++
 		for _, im := range f.Imports {
-			if strings.HasSuffix(im.Path.Value, "/internal/testtime\"") {
-				t.Errorf("%s imports internal/testtime", path)
+			for _, name := range []string{"internal/testtime", "internal/testport"} {
+				if strings.HasSuffix(im.Path.Value, "/"+name+"\"") {
+					t.Errorf("%s imports %s", path, name)
+				}
 			}
 		}
 		return nil

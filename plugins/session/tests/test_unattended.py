@@ -162,13 +162,23 @@ def test_green_built(box):
     assert oct(box.dir.stat().st_mode & 0o777) == "0o700"
 
 
+def _verb(argv):
+    """The verb of one git start: the first word after git's global options (`-C folder`, then
+    D1's `-c` settings, row s1-git-embedded-bare-repository)."""
+    i = 1
+    while argv[i] in ("-C", "-c"):
+        i += 2
+    return argv[i]
+
+
 def late(monkeypatch, verb):
     """git's `verb` never answers; the limits each git verb was given."""
     run_git, limits = unattended.gitinfo.run_git, {}
 
     def asked(argv, **kwargs):
-        limits.setdefault(argv[3], set()).add(kwargs["timeout"])
-        if argv[3] == verb:
+        name = _verb(argv)
+        limits.setdefault(name, set()).add(kwargs["timeout"])
+        if name == verb:
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
         return run_git(argv, **kwargs)
     monkeypatch.setattr(unattended.gitinfo, "run_git", asked)

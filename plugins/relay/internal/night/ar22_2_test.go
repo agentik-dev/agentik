@@ -3,7 +3,6 @@ package night_test
 import (
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +15,7 @@ import (
 	"github.com/agentik-dev/agentik-relay/internal/effects"
 	"github.com/agentik-dev/agentik-relay/internal/night"
 	"github.com/agentik-dev/agentik-relay/internal/relay"
+	"github.com/agentik-dev/agentik-relay/internal/testport"
 )
 
 // lockPortEnv hands this test binary's lock port to the children it
@@ -23,17 +23,14 @@ import (
 // the environment.
 const lockPortEnv = "AR22_2_NIGHT_LOCK_PORT"
 
-// useTestLockPort (TestMain) points night.LockPort at a free 127.0.0.1
-// port, or at the parent test binary's: no test binds the account's.
+// useTestLockPort (TestMain) points night.LockPort at a free port
+// (testport.Free), or at the parent test binary's: no test binds the account's.
 func useTestLockPort() error {
 	port, err := strconv.Atoi(os.Getenv(lockPortEnv))
 	if err != nil || port <= 0 {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
+		if port, err = testport.Free(); err != nil {
 			return fmt.Errorf("a free lock port: %w", err)
 		}
-		port = l.Addr().(*net.TCPAddr).Port
-		l.Close()
 		os.Setenv(lockPortEnv, strconv.Itoa(port))
 	}
 	night.LockPort = func() (int, error) { return port, nil }
